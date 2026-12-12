@@ -26,7 +26,12 @@ pub struct NowPlaying {
     /// Track duration in seconds, exposed as `length` on the wire.
     pub length: Option<i64>,
     pub paused: bool,
-    /// Playback position in seconds at `updated_at`. Older servers omit it.
+    /// Playback position in seconds at `updated_at`, exactly as reported by the
+    /// client (`None` for positionless clients; older servers omit it).
+    /// Consumers that need the current position add `now - updated_at` while
+    /// the track is not paused. The dashboard keeps the raw value on the wire
+    /// and does that interpolation itself, so what the client reported stays
+    /// observable.
     #[serde(default)]
     pub position: Option<f64>,
     /// When this track first became the now playing report; preserved across
