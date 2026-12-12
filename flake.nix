@@ -10,8 +10,12 @@
       pkgs = import nixpkgs { inherit system; };
       server = pkgs.callPackage ./nix/package.nix {
         rustPlatform = pkgs.pkgsStatic.rustPlatform;
-        pname = "nowplaying";
+        pname = "nowplaying-server";
         bin = "nowplaying";
+        testFlags = [
+          "--package"
+          "nowplaying-api"
+        ];
       };
       client = pkgs.callPackage ./nix/package.nix {
         pname = "nowplaying-client";
