@@ -168,14 +168,26 @@ fn listens_view(listens: Vec<Listen>) -> AnyView {
                     origin_url,
                 } = listen;
 
+                let time = played_seconds.map_or_else(
+                    || fmt_jst(listened_at).into_any(),
+                    |played| {
+                        (fmt_jst(listened_at), " 〜 ", fmt_jst(listened_at + played)).into_any()
+                    },
+                );
+
                 li().child((
-                    fmt_jst(listened_at),
-                    played_seconds.map(|played| ("〜", fmt_jst(listened_at + played))),
-                    " | ",
-                    track_label(artist, title, album, origin_url.as_deref()),
-                    duration.map(|duration| (" [", duration.to_string(), "s]")),
-                    " @ ",
-                    origin,
+                    div().class("listen-time").child(time),
+                    div().class("listen-track").child(track_label(
+                        artist,
+                        title,
+                        album,
+                        origin_url.as_deref(),
+                    )),
+                    div().class("listen-meta").child((
+                        duration.map(|duration| (duration.to_string(), "s")),
+                        duration.map(|_| " · "),
+                        origin,
+                    )),
                 ))
             })
             .collect::<Vec<_>>(),
@@ -450,14 +462,30 @@ pub fn App() -> impl IntoView {
     )
 }
 
-const LYRICS_CSS: &str = ".lyrics{margin:.5rem 0;line-height:1.6}\
+const DASHBOARD_CSS: &str = "\
+*,*::before,*::after{box-sizing:border-box}\
+html{-webkit-text-size-adjust:100%}\
+body{margin:0 auto;padding:1rem;padding-top:max(1rem,env(safe-area-inset-top));padding-left:max(1rem,env(safe-area-inset-left));padding-right:max(1rem,env(safe-area-inset-right));padding-bottom:max(1rem,env(safe-area-inset-bottom));max-width:48rem;font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif;line-height:1.5;overflow-wrap:break-word}\
+h1{font-size:1.5rem;margin:0 0 .75rem}\
+h2{font-size:1.1rem;margin:1.5rem 0 .5rem}\
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.25rem .75rem;margin:0}\
+dt{color:#666;white-space:nowrap}\
+dd{margin:0;overflow-wrap:anywhere}\
+a{overflow-wrap:anywhere}\
+.song-progress{height:.35rem;width:50%;background:#ddd;margin:.75rem 0}\
+.song-fill{height:100%;background:#555}\
+.lyrics{margin:.5rem 0;line-height:1.6;overflow-wrap:anywhere}\
+.lyrics p{margin:.35rem 0}\
 .lyric-prev,.lyric-next{color:#888}\
-.lyric-current{font-size:1.4em;font-weight:700}\
+.lyric-current{font-size:clamp(1.1rem,5vw,1.4rem);font-weight:700}\
 .lyric-sung{color:#e91e63}\
 .lyric-unsung{color:#999}\
-.song-progress{height:.35rem;width:50%;background:#ddd;margin:.5rem 0}\
-.song-fill{height:100%;background:#555}\
-.lyrics.instrumental{color:#666}";
+.lyrics.instrumental{color:#666}\
+ul{list-style:none;margin:.5rem 0;padding:0}\
+li{padding:.5rem 0;border-bottom:1px solid #eee;overflow-wrap:anywhere}\
+li:last-child{border-bottom:none}\
+.listen-time,.listen-meta{color:#666;font-size:.85rem}\
+@media (max-width:40rem){.song-progress{width:100%}}";
 
 /// Full document shell. `HydrationScripts` adds the loader for the WASM build
 /// of [`App`], so the page hydrates from the resource data serialized here.
@@ -475,8 +503,12 @@ pub fn shell(options: &LeptosOptions) -> impl IntoView {
 
     let head = head().child((
         meta().charset("utf-8"),
+        meta().attr("name", "viewport").attr(
+            "content",
+            "width=device-width, initial-scale=1, viewport-fit=cover",
+        ),
         title().child("nowplaying"),
-        style().child(LYRICS_CSS),
+        style().child(DASHBOARD_CSS),
         hydration,
     ));
     let body = body().child(App());
