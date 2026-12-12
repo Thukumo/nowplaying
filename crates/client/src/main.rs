@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -95,13 +96,60 @@ fn read_player(player: &Player) -> Result<PlayerInfo> {
     })
 }
 
+/// Maximum number of durable requests (scrobbles and stops) kept for retry.
+const QUEUE_CAP: usize = 32;
+/// Maximum number of queued requests sent per poll-loop iteration.
+const FLUSH_BUDGET: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    /// The server accepted the request (2xx).
+    Success,
+    /// Retrying cannot help (4xx except 429); the request is dropped.
+    Permanent,
+    /// The server or the network is in a bad state (5xx, 429, transport
+    /// errors); the request is kept for a later attempt.
+    Transient,
+}
+
+/// Whether a non-success HTTP status is worth retrying later.
+fn retryable(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+fn classify_status(status: u16) -> SendOutcome {
+    if (200..=299).contains(&status) {
+        SendOutcome::Success
+    } else if retryable(status) {
+        SendOutcome::Transient
+    } else {
+        SendOutcome::Permanent
+    }
+}
+
 struct Client {
     http: reqwest::blocking::Client,
     config: Config,
+    /// Scrobbles and stops that failed transiently, oldest first. Only
+    /// `single` and `playing_now`+`stopped` requests are queued; plain
+    /// `playing_now` snapshots are superseded by the next poll.
+    ///
+    /// The queue lives in memory only: a crash of this process still loses
+    /// whatever is pending.
+    pending: VecDeque<SubmitRequest>,
 }
 
 impl Client {
-    fn post(&self, req: &SubmitRequest) {
+    const fn new(http: reqwest::blocking::Client, config: Config) -> Self {
+        Self {
+            http,
+            config,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Attempt a request exactly once, without touching the retry queue.
+    fn send_once(&self, req: &SubmitRequest) -> SendOutcome {
         let url = format!("{}/1/submit-listens", self.config.server);
         match self
             .http
@@ -110,33 +158,111 @@ impl Client {
             .json(req)
             .send()
         {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => eprintln!(
-                "nowplaying: {} returned {} for {}",
-                self.config.server,
-                resp.status(),
-                req.listen_type
-            ),
-            Err(e) => eprintln!(
-                "nowplaying: failed to POST {} to {}: {e}",
-                req.listen_type, self.config.server
-            ),
+            Ok(resp) if resp.status().is_success() => SendOutcome::Success,
+            Ok(resp) => {
+                let outcome = classify_status(resp.status().as_u16());
+                eprintln!(
+                    "nowplaying: {} returned {} for {}",
+                    self.config.server,
+                    resp.status(),
+                    req.listen_type
+                );
+                outcome
+            }
+            Err(e) => {
+                eprintln!(
+                    "nowplaying: failed to POST {} to {}: {e}",
+                    req.listen_type, self.config.server
+                );
+                SendOutcome::Transient
+            }
         }
     }
 
-    fn post_playing(&self, info: &PlayerInfo) {
+    /// Send a request that matters (a scrobble or a stop): transient failures
+    /// are queued for retry, permanent ones are logged and dropped.
+    fn post(&mut self, req: SubmitRequest) {
+        // While older requests are pending, enqueue behind them rather than
+        // sending out of order: a stop must not overtake the scrobble that
+        // was produced just before it.
+        if !self.pending.is_empty() {
+            self.enqueue(req);
+            return;
+        }
+        match self.send_once(&req) {
+            SendOutcome::Success => {}
+            SendOutcome::Permanent => eprintln!(
+                "nowplaying: dropping {} after a non-retryable response",
+                req.listen_type
+            ),
+            SendOutcome::Transient => self.enqueue(req),
+        }
+    }
+
+    /// Send a state snapshot. `playing_now` reports are superseded by the next
+    /// poll, so a failure is only logged, never retried.
+    fn post_snapshot(&self, req: &SubmitRequest) {
+        if self.send_once(req) == SendOutcome::Transient {
+            eprintln!(
+                "nowplaying: {} not retried; the next poll refreshes playback state",
+                req.listen_type
+            );
+        }
+    }
+
+    fn enqueue(&mut self, req: SubmitRequest) {
+        if self.pending.len() >= QUEUE_CAP {
+            if let Some(dropped) = self.pending.pop_front() {
+                eprintln!(
+                    "nowplaying: retry queue full ({QUEUE_CAP}), dropped oldest {} request",
+                    dropped.listen_type
+                );
+            }
+        }
+        eprintln!(
+            "nowplaying: queued {} for retry ({}/{QUEUE_CAP} pending)",
+            req.listen_type,
+            self.pending.len() + 1
+        );
+        self.pending.push_back(req);
+    }
+
+    /// Retry pending requests in order. Stops at the first transient failure
+    /// so an unreachable server does not stall the poll loop.
+    fn flush_pending(&mut self) {
+        let mut sent = 0;
+        while sent < FLUSH_BUDGET {
+            let outcome = {
+                let Some(req) = self.pending.front() else {
+                    break;
+                };
+                self.send_once(req)
+            };
+            match outcome {
+                // Delivered or undeliverable for good: either way it must not
+                // be retried.
+                SendOutcome::Success | SendOutcome::Permanent => {
+                    self.pending.pop_front();
+                    sent += 1;
+                }
+                SendOutcome::Transient => break,
+            }
+        }
+    }
+
+    fn post_playing(&mut self, info: &PlayerInfo) {
         self.post_state(info, None, false);
     }
 
-    fn post_paused(&self, info: &PlayerInfo) {
+    fn post_paused(&mut self, info: &PlayerInfo) {
         self.post_state(info, Some(true), false);
     }
 
-    fn post_stopped(&self, info: &PlayerInfo) {
+    fn post_stopped(&mut self, info: &PlayerInfo) {
         self.post_state(info, None, true);
     }
 
-    fn post_state(&self, info: &PlayerInfo, paused: Option<bool>, stopped: bool) {
+    fn post_state(&mut self, info: &PlayerInfo, paused: Option<bool>, stopped: bool) {
         let mut metadata = info.to_track_metadata(paused);
         metadata.additional_info.stopped = stopped.then_some(true);
         let req = SubmitRequest {
@@ -146,10 +272,16 @@ impl Client {
                 track_metadata: metadata,
             }],
         };
-        self.post(&req);
+        if stopped {
+            // A stop is a durable event: losing it would leave the dashboard
+            // showing a track that is no longer playing.
+            self.post(req);
+        } else {
+            self.post_snapshot(&req);
+        }
     }
 
-    fn post_scrobble(&self, info: &PlayerInfo, listened_at: i64) {
+    fn post_scrobble(&mut self, info: &PlayerInfo, listened_at: i64) {
         let req = SubmitRequest {
             listen_type: "single".to_string(),
             payload: vec![Listen {
@@ -157,7 +289,7 @@ impl Client {
                 track_metadata: info.to_track_metadata(None),
             }],
         };
-        self.post(&req);
+        self.post(req);
     }
 }
 
@@ -170,7 +302,7 @@ struct BridgeState {
 }
 
 impl BridgeState {
-    fn finalize(&self, client: &Client, track: &PlayerInfo, now: i64) {
+    fn finalize(&self, client: &mut Client, track: &PlayerInfo, now: i64) {
         let active = if track.status == PlaybackStatus::Playing {
             now - self.segment_start
         } else {
@@ -181,7 +313,7 @@ impl BridgeState {
         }
     }
 
-    fn on_player(&mut self, client: &Client, info: &PlayerInfo, now: i64) {
+    fn on_player(&mut self, client: &mut Client, info: &PlayerInfo, now: i64) {
         if info.status == PlaybackStatus::Stopped {
             if let Some(last) = self.track.take() {
                 self.finalize(client, &last, now);
@@ -250,7 +382,7 @@ impl BridgeState {
         }
     }
 
-    fn on_no_player(&mut self, client: &Client, now: i64) {
+    fn on_no_player(&mut self, client: &mut Client, now: i64) {
         if let Some(track) = self.track.take() {
             self.finalize(client, &track, now);
             client.post_stopped(&track);
@@ -273,17 +405,20 @@ fn find_player_by_bus_name(finder: &PlayerFinder, name: &str) -> Option<Player> 
 fn main() -> Result<()> {
     let config = Config::from_env()?;
     let http = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
         .build()
         .context("cannot build http client")?;
-    let client = Client { http, config };
+    let mut client = Client::new(http, config);
     let finder = PlayerFinder::new().context("cannot connect to the D-Bus session bus")?;
 
     let mut state = BridgeState::default();
 
     loop {
         std::thread::sleep(Duration::from_secs(client.config.poll_seconds));
+        // Retry queued scrobbles/stops before reading MPRIS, so new events are
+        // appended behind older ones and ordering is preserved.
+        client.flush_pending();
         let now = unix_now();
         // While everything is paused, keep reporting the player we were
         // already tracking instead of flipping to an arbitrary paused one
@@ -306,10 +441,88 @@ fn main() -> Result<()> {
 
         match player {
             Some(player) => match read_player(&player) {
-                Ok(info) => state.on_player(&client, &info, now),
+                Ok(info) => state.on_player(&mut client, &info, now),
                 Err(e) => eprintln!("nowplaying: failed to read player: {e:#}"),
             },
-            None => state.on_no_player(&client, now),
+            None => state.on_no_player(&mut client, now),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_status, retryable, Client, Config, Listen, SendOutcome, SubmitRequest,
+        TrackMetadata, QUEUE_CAP,
+    };
+    use nowplaying_proto::AdditionalInfo;
+
+    fn test_client() -> Client {
+        // No network is used by the tests below; the URL is never contacted.
+        Client::new(
+            reqwest::blocking::Client::new(),
+            Config {
+                server: "http://127.0.0.1:1".to_string(),
+                token: "test".to_string(),
+                poll_seconds: 5,
+                min_play_seconds: 15,
+            },
+        )
+    }
+
+    fn request(listen_type: &str, listened_at: i64) -> SubmitRequest {
+        SubmitRequest {
+            listen_type: listen_type.to_string(),
+            payload: vec![Listen {
+                listened_at: Some(listened_at),
+                track_metadata: TrackMetadata {
+                    artist_name: String::new(),
+                    track_name: String::new(),
+                    release_name: None,
+                    additional_info: AdditionalInfo::default(),
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn retryable_marks_transient_statuses() {
+        assert!(retryable(429), "rate limiting should be retried");
+        for status in [500, 502, 503, 504, 599] {
+            assert!(retryable(status), "{status} should be retryable");
+        }
+    }
+
+    #[test]
+    fn retryable_rejects_final_statuses() {
+        for status in [200, 201, 204, 301, 400, 401, 403, 404, 422] {
+            assert!(!retryable(status), "{status} should not be retryable");
+        }
+    }
+
+    #[test]
+    fn classify_status_maps_http_results() {
+        assert_eq!(classify_status(200), SendOutcome::Success);
+        assert_eq!(classify_status(204), SendOutcome::Success);
+        assert_eq!(classify_status(400), SendOutcome::Permanent);
+        assert_eq!(classify_status(401), SendOutcome::Permanent);
+        assert_eq!(classify_status(404), SendOutcome::Permanent);
+        assert_eq!(classify_status(429), SendOutcome::Transient);
+        assert_eq!(classify_status(500), SendOutcome::Transient);
+        assert_eq!(classify_status(503), SendOutcome::Transient);
+    }
+
+    #[test]
+    fn queue_keeps_order_and_drops_oldest_when_full() {
+        let mut client = test_client();
+        for i in 0..i64::try_from(QUEUE_CAP + 2).unwrap() {
+            client.enqueue(request("single", i));
+        }
+        assert_eq!(client.pending.len(), QUEUE_CAP);
+        // The two oldest entries were dropped, and the rest stayed in order.
+        let first = client.pending.front().unwrap().payload[0].listened_at;
+        let last = client.pending.back().unwrap().payload[0].listened_at;
+        assert_eq!(first, Some(2));
+        assert_eq!(last, Some(i64::try_from(QUEUE_CAP + 1).unwrap()));
     }
 }
