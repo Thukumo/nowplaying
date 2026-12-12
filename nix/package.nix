@@ -5,6 +5,7 @@
   bin,
   nativeBuildInputs ? [ ],
   buildInputs ? [ ],
+  extraEnv ? { },
 }:
 
 rustPlatform.buildRustPackage (rec {
@@ -27,4 +28,4 @@ rustPlatform.buildRustPackage (rec {
     license = lib.licenses.mit;
     mainProgram = bin;
   };
-})
+} // extraEnv)

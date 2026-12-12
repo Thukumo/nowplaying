@@ -5,16 +5,49 @@ edition.workspace = true
 license.workspace = true
 description = "Web dashboard for the nowplaying server"
 
+[lib]
+name = "nowplaying_dashboard"
+path = "src/lib.rs"
+crate-type = [ "cdylib", "rlib" ]
+
 [[bin]]
 name = "nowplaying-dashboard"
 path = "src/main.rs"
+required-features = [ "ssr" ]
+
+[features]
+default = [ "ssr" ]
+ssr = [
+  "dep:any_spawner",
+  "dep:anyhow",
+  "dep:axum",
+  "dep:leptos_axum",
+  "dep:reqwest",
+  "dep:tokio",
+  "leptos/ssr",
+]
+hydrate = [
+  "dep:console_error_panic_hook",
+  "dep:wasm-bindgen",
+  "dep:web-sys",
+  "leptos/hydrate",
+]
 
 [dependencies]
-anyhow = "1"
-reqwest = { version = "0.12", default-features = false, features = [ "json", "rustls-tls" ] }
+any_spawner = { version = "0.3", optional = true }
+anyhow = { version = "1", optional = true }
+axum = { version = "0.8", optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }
+leptos = { version = "0.8.23", default-features = false }
+leptos_axum = { version = "0.8.10", optional = true }
+reqwest = { version = "0.12", default-features = false, features = [ "json", "rustls-tls" ], optional = true }
 serde = { version = "1", features = [ "derive" ] }
-tokio = { version = "1", features = [ "rt-multi-thread", "macros" ] }
-topcoat = "0.5"
+tokio = { version = "1", features = [ "macros", "net", "rt-multi-thread", "sync" ], optional = true }
+# Pinned to the wasm-bindgen CLI version in the pinned nixpkgs, which
+# `nix/hydration.nix` uses. web-sys pulls wasm-bindgen transitively, so it has
+# to be pinned to the matching version as well.
+wasm-bindgen = { version = "=0.2.121", optional = true }
+web-sys = { version = "=0.3.98", optional = true }
 
 [lints]
 workspace = true

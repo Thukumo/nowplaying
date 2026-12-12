@@ -1,195 +1,137 @@
-use std::time::Duration;
+use axum::{
+    body::Body,
+    extract::State,
+    http::Request,
+    response::Response,
+    routing::{get, post},
+    Router,
+};
+use leptos::prelude::*;
+use nowplaying_dashboard::shell;
 
-use serde::Deserialize;
-use topcoat::{
-    Result,
-    context::{Cx, app_context},
-    router::{Router, RouterBuilderDiscoverExt, page},
-    view::view,
+#[cfg(dashboard_assets)]
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
 };
 
-struct App {
-    client: reqwest::Client,
-    api_url: String,
-    listens_limit: u64,
+async fn render(State(options): State<LeptosOptions>, request: Request<Body>) -> Response {
+    let handler = leptos_axum::render_app_async(move || shell(&options));
+    handler(request).await
 }
 
-#[derive(Debug, Deserialize)]
-struct NowPlaying {
-    origin: String,
-    origin_url: Option<String>,
-    artist: String,
-    title: String,
-    album: Option<String>,
-    length: Option<i64>,
-    paused: bool,
-    updated_at: i64,
+async fn security_headers(request: Request<Body>, next: axum::middleware::Next) -> Response {
+    use axum::http::{header::HeaderName, HeaderValue};
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    response
 }
 
-#[derive(Debug, Deserialize)]
-struct Listens {
-    listens: Vec<Listen>,
+#[cfg(dashboard_assets)]
+fn make_etag(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
-#[derive(Debug, Deserialize)]
-struct Listen {
-    listened_at: i64,
-    artist: String,
-    title: String,
-    album: Option<String>,
-    duration: Option<i64>,
-    played_seconds: Option<i64>,
-    origin: String,
-    origin_url: Option<String>,
-}
-
-async fn fetch_nowplaying(app: &App) -> Result<Option<NowPlaying>> {
-    let url = format!("{}/api/v1/nowplaying", app.api_url);
-    let resp = app.client.get(&url).send().await?;
-    match resp.status() {
-        reqwest::StatusCode::NO_CONTENT => Ok(None),
-        reqwest::StatusCode::OK => Ok(Some(resp.json().await?)),
-        status => Err(anyhow::anyhow!("nowplaying API returned {status}").into()),
+#[cfg(dashboard_assets)]
+fn asset_response(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    etag: &'static str,
+    body: Body,
+) -> Response {
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(etag)
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
     }
+
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
 }
 
-async fn fetch_listens(app: &App) -> Result<Vec<Listen>> {
-    let url = format!("{}/api/v1/listens?limit={}", app.api_url, app.listens_limit);
-    let resp = app.client.get(&url).send().await?;
-    let body: Listens = resp.json().await?;
-    Ok(body.listens)
+#[cfg(dashboard_assets)]
+async fn hydrate_js(headers: HeaderMap) -> Response {
+    static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let etag = ETAG.get_or_init(|| make_etag(nowplaying_dashboard::HYDRATE_JS.as_bytes()));
+
+    asset_response(
+        &headers,
+        "text/javascript; charset=utf-8",
+        etag,
+        Body::from(nowplaying_dashboard::HYDRATE_JS),
+    )
 }
 
-/// Format a unix timestamp as a JST date-time string.
-#[allow(clippy::many_single_char_names)]
-fn fmt_jst(unix: i64) -> String {
-    const JST: i64 = 9 * 3600;
-    let secs = unix + JST;
-    let days = secs.div_euclid(86_400);
-    let time = secs.rem_euclid(86_400);
-    let (h, m, s) = (time / 3600, (time % 3600) / 60, time % 60);
-    let (y, mth, d) = civil_from_days(days);
-    format!("{y:04}-{mth:02}-{d:02} {h:02}:{m:02}:{s:02}")
-}
+#[cfg(dashboard_assets)]
+async fn hydrate_wasm(headers: HeaderMap) -> Response {
+    static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let etag = ETAG.get_or_init(|| make_etag(nowplaying_dashboard::HYDRATE_WASM));
 
-/// Convert days since 1970-01-01 to a (year, month, day) triple (Howard Hinnant's algorithm).
-#[allow(clippy::many_single_char_names, clippy::missing_const_for_fn)]
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    asset_response(
+        &headers,
+        "application/wasm",
+        etag,
+        Body::from(nowplaying_dashboard::HYDRATE_WASM),
+    )
 }
 
 #[tokio::main]
-async fn main() {
-    let api_url = std::env::var("NOWPLAYING_API")
-        .unwrap_or_else(|_| "https://api-nowplaying.tsukumo.f5.si".to_string());
-    let listens_limit = std::env::var("NOWPLAYING_LISTENS_LIMIT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(25);
-    let app = App {
-        client: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
-            .build()
-            .unwrap(),
-        api_url,
-        listens_limit,
-    };
-    topcoat::start(Router::builder().discover().app_context(app).build())
-        .await
-        .unwrap();
-}
+async fn main() -> anyhow::Result<()> {
+    any_spawner::Executor::init_tokio()?;
 
-#[page("/")]
-async fn home(cx: &Cx) -> Result {
-    let app = app_context::<App>(cx);
-    let nowplaying = fetch_nowplaying(app).await?;
-    let listens = fetch_listens(app).await?;
-    view! {
-        <!DOCTYPE html>
-        <html lang="ja">
-            <head>
-                <meta charset="utf-8" />
-                <meta http-equiv="refresh" content="5" />
-                <title>"nowplaying"</title>
-                topcoat::dev::script()
-            </head>
-            <body>
-                <h1>"Now Playing"</h1>
-                if let Some(np) = nowplaying {
-                    <dl>
-                        <dt>"Track"</dt>
-                        <dd>
-                            if let Some(url) = np.origin_url.as_ref() {
-                                <a href=(url) target="_blank" rel="noopener noreferrer">
-                                    (np.artist) " - " (np.title)
-                                    if let Some(album) = np.album.as_ref() {
-                                        " (" (album) ")"
-                                    }
-                                </a>
-                            } else {
-                                (np.artist) " - " (np.title)
-                                if let Some(album) = np.album.as_ref() {
-                                    " (" (album) ")"
-                                }
-                            }
-                        </dd>
-                        <dt>"Origin"</dt> <dd>(np.origin)</dd>
-                        <dt>"Status"</dt>
-                        <dd>
-                            if np.paused {
-                                "paused"
-                            } else {
-                                "playing"
-                            }
-                        </dd>
-                        if let Some(length) = np.length {
-                            <dt>"Length"</dt> <dd>(length) "s"</dd>
-                        }
-                        <dt>"Updated"</dt> <dd>(fmt_jst(np.updated_at))</dd>
-                    </dl>
-                } else {
-                    <p>"Nothing is playing."</p>
-                }
-                <h2>"Recent"</h2>
-                <ul>
-                    for l in listens {
-                        <li>
-                            (fmt_jst(l.listened_at))
-                            if let Some(played) = l.played_seconds {
-                                "〜" (fmt_jst(l.listened_at + played))
-                            }
-                            " | "
-                            if let Some(url) = l.origin_url.as_ref() {
-                                <a href=(url) target="_blank" rel="noopener noreferrer">
-                                    (l.artist) " - " (l.title)
-                                    if let Some(album) = l.album.as_ref() {
-                                        " (" (album) ")"
-                                    }
-                                </a>
-                            } else {
-                                (l.artist) " - " (l.title)
-                                if let Some(album) = l.album.as_ref() {
-                                    " (" (album) ")"
-                                }
-                            }
-                            if let Some(duration) = l.duration {
-                                " [" (duration) "s]"
-                            }
-                            " @ " (l.origin)
-                        </li>
-                    }
-                </ul>
-            </body>
-        </html>
+    let options = LeptosOptions::builder()
+        .output_name("dashboard")
+        .site_pkg_dir("pkg")
+        .build();
+    let bind =
+        std::env::var("NOWPLAYING_DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+
+    #[allow(unused_mut)]
+    let mut router = Router::new()
+        .route("/", get(render))
+        .route("/api/{*fn_name}", post(leptos_axum::handle_server_fns));
+
+    #[cfg(dashboard_assets)]
+    {
+        router = router
+            .route("/pkg/dashboard.js", get(hydrate_js))
+            .route("/pkg/dashboard_bg.wasm", get(hydrate_wasm));
     }
+
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("nowplaying-dashboard listening on {bind}");
+    axum::serve(
+        listener,
+        router
+            .with_state(options)
+            .layer(axum::middleware::from_fn(security_headers)),
+    )
+    .await?;
+    Ok(())
 }

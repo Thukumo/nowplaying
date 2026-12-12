@@ -19,10 +19,14 @@
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.dbus ];
       };
+      hydration = pkgs.callPackage ./nix/hydration.nix { };
       dashboard = pkgs.callPackage ./nix/package.nix {
         rustPlatform = pkgs.pkgsStatic.rustPlatform;
         pname = "nowplaying-dashboard";
         bin = "nowplaying-dashboard";
+        extraEnv = {
+          NOWPLAYING_DASHBOARD_DIST = hydration;
+        };
       };
     in
     {
@@ -30,6 +34,7 @@
         default = server;
         server = server;
         client = client;
+        inherit hydration;
         dashboard = dashboard;
         image = pkgs.callPackage ./nix/image.nix {
           pkg = server;
