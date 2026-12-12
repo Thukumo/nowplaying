@@ -36,6 +36,8 @@ pub struct NowPlaying {
     pub album: Option<String>,
     pub duration: Option<i64>,
     pub status: PlayStatus,
+    /// Playback position in seconds at the time of the latest report.
+    pub position: Option<f64>,
     /// When this track first became the now playing report; preserved across
     /// same-track reports so the playing period can be measured at the end.
     pub started_at: i64,
@@ -113,7 +115,12 @@ impl State {
     /// The server keeps no history or extrapolation anchors of its own;
     /// freshness and position accuracy are the reporting client's job.
     pub fn report_now_playing(&mut self, listen: &Listen, now: i64) {
-        if listen.track_metadata.additional_info.stopped.unwrap_or(false) {
+        if listen
+            .track_metadata
+            .additional_info
+            .stopped
+            .unwrap_or(false)
+        {
             self.now_playing = None;
             return;
         }
@@ -125,9 +132,10 @@ impl State {
         let origin = listen.origin();
         let artist = listen.track_metadata.artist_name.clone();
         let title = listen.track_metadata.track_name.clone();
-        let same_track = self.now_playing.as_ref().is_some_and(|np| {
-            np.origin == origin && np.artist == artist && np.title == title
-        });
+        let same_track = self
+            .now_playing
+            .as_ref()
+            .is_some_and(|np| np.origin == origin && np.artist == artist && np.title == title);
         self.now_playing = Some(NowPlaying {
             origin,
             origin_url: listen.track_metadata.additional_info.origin_url.clone(),
@@ -140,6 +148,7 @@ impl State {
             } else {
                 PlayStatus::Playing
             },
+            position: listen.track_metadata.additional_info.position,
             started_at: if same_track {
                 self.now_playing.as_ref().unwrap().started_at
             } else {

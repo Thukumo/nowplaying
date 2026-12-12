@@ -188,6 +188,7 @@ async fn nowplaying(AxumState(state): AxumState<Arc<AppState>>) -> Response {
             "album": np.album,
             "length": np.duration,
             "paused": np.status == PlayStatus::Paused,
+            "position": np.position,
             "started_at": np.started_at,
             "updated_at": np.updated_at,
         }),

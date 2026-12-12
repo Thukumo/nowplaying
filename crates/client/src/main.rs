@@ -13,8 +13,7 @@ struct Config {
 
 impl Config {
     fn from_env() -> Result<Self> {
-        let server =
-            std::env::var("NOWPLAYING_SERVER").context("NOWPLAYING_SERVER must be set")?;
+        let server = std::env::var("NOWPLAYING_SERVER").context("NOWPLAYING_SERVER must be set")?;
         let token = std::env::var("NOWPLAYING_TOKEN").context("NOWPLAYING_TOKEN must be set")?;
         Ok(Self {
             server,
@@ -44,6 +43,7 @@ struct PlayerInfo {
     album: Option<String>,
     length_secs: Option<i64>,
     url: Option<String>,
+    position: Option<f64>,
 }
 
 impl PlayerInfo {
@@ -58,6 +58,7 @@ impl PlayerInfo {
                 music_service_name: Some(self.player.clone()),
                 media_player: Some(self.player.clone()),
                 origin_url: self.url.clone(),
+                position: self.position,
                 paused,
                 stopped: None,
             },
@@ -67,7 +68,9 @@ impl PlayerInfo {
 
 fn read_player(player: &Player) -> Result<PlayerInfo> {
     let player_name = player.bus_name_trimmed().to_string();
-    let status = player.get_playback_status().context("get_playback_status")?;
+    let status = player
+        .get_playback_status()
+        .context("get_playback_status")?;
     let meta = player.get_metadata().unwrap_or_default();
     let artist = meta.artists().unwrap_or_default().join(", ");
     let title = meta.title().unwrap_or_default().to_string();
@@ -76,6 +79,10 @@ fn read_player(player: &Player) -> Result<PlayerInfo> {
         .length()
         .map(|d| i64::try_from(d.as_micros() / 1_000_000).unwrap_or(i64::MAX));
     let url = meta.url().map(str::to_string);
+    let position = player
+        .get_position()
+        .ok()
+        .map(|duration| duration.as_secs_f64());
     Ok(PlayerInfo {
         player: player_name,
         status,
@@ -84,6 +91,7 @@ fn read_player(player: &Player) -> Result<PlayerInfo> {
         album,
         length_secs,
         url,
+        position,
     })
 }
 
@@ -192,19 +200,17 @@ impl BridgeState {
             .is_some_and(|t| t.player == info.player && t.title == info.title);
 
         if !same_track {
-            if info.status == PlaybackStatus::Paused {
-                // a paused player we are not tracking must not resurrect as a
-                // new now playing; end the current session instead
-                if let Some(last) = self.track.take() {
-                    self.finalize(client, &last, now);
-                    client.post_stopped(&last);
-                }
-                return;
-            }
             if let Some(last) = self.track.take() {
                 self.finalize(client, &last, now);
+                if info.status == PlaybackStatus::Paused {
+                    client.post_stopped(&last);
+                }
             }
-            client.post_playing(info);
+            if info.status == PlaybackStatus::Paused {
+                client.post_paused(info);
+            } else {
+                client.post_playing(info);
+            }
             self.track = Some(info.clone());
             self.started_at = now;
             self.segment_start = now;
@@ -216,32 +222,28 @@ impl BridgeState {
             return;
         };
         // some players set origin_url (and friends) a moment after the track
-        // starts; refresh the metadata we store, and re-report once the url
-        // shows up so the server eventually has it
-        let url_appeared = track.url.is_none() && info.url.is_some();
+        // starts; refresh the metadata we store, and report the current
+        // position every poll so the dashboard can follow seeks and pauses.
         track.url.clone_from(&info.url);
         track.album.clone_from(&info.album);
         track.length_secs = info.length_secs;
+        track.position = info.position;
         match (info.status, track.status) {
             (PlaybackStatus::Paused, PlaybackStatus::Playing) => {
                 self.played += now - self.segment_start;
                 self.segment_start = now;
                 track.status = PlaybackStatus::Paused;
-                client.post_paused(info);
             }
             (PlaybackStatus::Playing, PlaybackStatus::Paused) => {
                 self.segment_start = now;
                 track.status = PlaybackStatus::Playing;
-                client.post_playing(info);
             }
             _ => {}
         }
-        if url_appeared {
-            if info.status == PlaybackStatus::Paused {
-                client.post_paused(info);
-            } else {
-                client.post_playing(info);
-            }
+        if info.status == PlaybackStatus::Paused {
+            client.post_paused(info);
+        } else {
+            client.post_playing(info);
         }
     }
 

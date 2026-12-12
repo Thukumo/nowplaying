@@ -57,6 +57,8 @@
           rust-analyzer
           pkg-config
           dbus
+          lld
+          wasm-bindgen-cli
         ];
       };
 

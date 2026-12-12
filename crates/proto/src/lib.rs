@@ -36,6 +36,9 @@ pub struct AdditionalInfo {
     pub media_player: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_url: Option<String>,
+    /// Playback position in seconds at the time this report was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
