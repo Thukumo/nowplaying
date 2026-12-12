@@ -1,4 +1,5 @@
-use nowplaying_proto::Listen;
+use nowplaying_api::{Listen, NowPlaying};
+use nowplaying_proto::Listen as SubmittedListen;
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -7,7 +8,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
 
 const KEEP_LISTENS: usize = 100;
 
@@ -21,46 +21,8 @@ pub fn unix_now() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayStatus {
-    Playing,
-    Paused,
-}
-
-#[derive(Debug, Clone)]
-pub struct NowPlaying {
-    pub origin: String,
-    pub origin_url: Option<String>,
-    pub artist: String,
-    pub title: String,
-    pub album: Option<String>,
-    pub duration: Option<i64>,
-    pub status: PlayStatus,
-    /// Playback position in seconds at the time of the latest report.
-    pub position: Option<f64>,
-    /// When this track first became the now playing report; preserved across
-    /// same-track reports so the playing period can be measured at the end.
-    pub started_at: i64,
-    /// When the latest report was received.
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListenRow {
-    pub listened_at: i64,
-    pub artist: String,
-    pub title: String,
-    pub album: Option<String>,
-    pub duration: Option<i64>,
-    /// How long the track occupied the now playing slot, measured server-side
-    /// from the first report to the scrobble. None for imported/foreign rows.
-    pub played_seconds: Option<i64>,
-    pub origin: String,
-    pub origin_url: Option<String>,
-}
-
 pub struct State {
-    listens: VecDeque<ListenRow>,
+    listens: VecDeque<Listen>,
     // TODO: track now-playing per client/origin instead of globally. With this
     // single slot, simultaneous clients overwrite each other's state and one
     // client's stop can only be disambiguated by origin+title.
@@ -117,7 +79,7 @@ impl State {
     /// Store the latest report as the current now playing state.
     /// The server keeps no history or extrapolation anchors of its own;
     /// freshness and position accuracy are the reporting client's job.
-    pub fn report_now_playing(&mut self, listen: &Listen, now: i64) {
+    pub fn report_now_playing(&mut self, listen: &SubmittedListen, now: i64) {
         let origin = listen.origin();
         let artist = listen.track_metadata.artist_name.clone();
         let title = listen.track_metadata.track_name.clone();
@@ -156,12 +118,8 @@ impl State {
             artist,
             title,
             album: listen.track_metadata.release_name.clone(),
-            duration: listen.track_metadata.additional_info.duration_seconds(),
-            status: if paused {
-                PlayStatus::Paused
-            } else {
-                PlayStatus::Playing
-            },
+            length: listen.track_metadata.additional_info.duration_seconds(),
+            paused,
             position: listen.track_metadata.additional_info.position,
             started_at: if same_track {
                 self.now_playing.as_ref().unwrap().started_at
@@ -172,8 +130,13 @@ impl State {
         });
     }
 
-    pub fn insert_listen(&mut self, listen: &Listen, now: i64, played_seconds: Option<i64>) {
-        let row = ListenRow {
+    pub fn insert_listen(
+        &mut self,
+        listen: &SubmittedListen,
+        now: i64,
+        played_seconds: Option<i64>,
+    ) {
+        let row = Listen {
             listened_at: listen.listened_at.unwrap_or(now),
             artist: listen.track_metadata.artist_name.clone(),
             title: listen.track_metadata.track_name.clone(),
@@ -204,7 +167,7 @@ impl State {
         self.now_playing.as_ref()
     }
 
-    pub fn list_listens(&self, limit: usize) -> Vec<ListenRow> {
+    pub fn list_listens(&self, limit: usize) -> Vec<Listen> {
         self.listens.iter().rev().take(limit).cloned().collect()
     }
 }
@@ -221,8 +184,8 @@ mod tests {
         paused: bool,
         stopped: bool,
         position: Option<f64>,
-    ) -> Listen {
-        Listen {
+    ) -> SubmittedListen {
+        SubmittedListen {
             listened_at: None,
             track_metadata: TrackMetadata {
                 artist_name: artist.to_string(),
@@ -318,7 +281,7 @@ mod tests {
         );
 
         let np = state.latest_now_playing().expect("now playing");
-        assert_eq!(np.status, PlayStatus::Paused);
+        assert!(np.paused);
         assert_eq!(np.started_at, 100);
         assert_eq!(np.position, Some(74.0));
     }

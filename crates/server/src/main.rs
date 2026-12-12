@@ -12,9 +12,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use nowplaying_proto::SubmitRequest;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::state::{unix_now, NowPlaying, PlayStatus, State};
+use crate::state::{unix_now, State};
+use nowplaying_api::NowPlaying;
 
 const POSITIONLESS_GRACE_SECS: i64 = 60;
 
@@ -33,10 +34,10 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
 
 #[allow(clippy::cast_precision_loss)]
 fn is_expired(np: &NowPlaying, now: i64, slack_secs: i64, clear_positionless: bool) -> bool {
-    if np.status == PlayStatus::Paused {
+    if np.paused {
         return false;
     }
-    let Some(duration) = np.duration.filter(|duration| *duration > 0) else {
+    let Some(duration) = np.length.filter(|duration| *duration > 0) else {
         return false;
     };
     let deadline = duration + slack_secs;
@@ -49,7 +50,7 @@ fn is_expired(np: &NowPlaying, now: i64, slack_secs: i64, clear_positionless: bo
     clear_positionless && now - np.started_at > deadline + POSITIONLESS_GRACE_SECS
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+fn json_response<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
     (status, Json(body)).into_response()
 }
 
@@ -220,21 +221,7 @@ async fn nowplaying(AxumState(state): AxumState<Arc<AppState>>) -> Response {
     ) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    json_response(
-        StatusCode::OK,
-        json!({
-            "origin": np.origin,
-            "origin_url": np.origin_url,
-            "artist": np.artist,
-            "title": np.title,
-            "album": np.album,
-            "length": np.duration,
-            "paused": np.status == PlayStatus::Paused,
-            "position": np.position,
-            "started_at": np.started_at,
-            "updated_at": np.updated_at,
-        }),
-    )
+    json_response(StatusCode::OK, np)
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,25 +234,13 @@ async fn listens(
     Query(query): Query<LimitQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
-    let rows = state.state.lock().unwrap().list_listens(limit);
-    let listens: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "listened_at": r.listened_at,
-                "artist": r.artist,
-                "title": r.title,
-                "album": r.album,
-                "duration": r.duration,
-                "played_seconds": r.played_seconds,
-                "origin": r.origin,
-                "origin_url": r.origin_url,
-            })
-        })
-        .collect();
+    let listens = state.state.lock().unwrap().list_listens(limit);
     json_response(
         StatusCode::OK,
-        json!({ "count": listens.len(), "listens": listens }),
+        nowplaying_api::Listens {
+            count: listens.len(),
+            listens,
+        },
     )
 }
 
@@ -286,12 +261,8 @@ mod tests {
             artist: "artist".to_string(),
             title: "title".to_string(),
             album: None,
-            duration,
-            status: if paused {
-                PlayStatus::Paused
-            } else {
-                PlayStatus::Playing
-            },
+            length: duration,
+            paused,
             position,
             started_at,
             updated_at,

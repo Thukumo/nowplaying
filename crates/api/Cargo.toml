@@ -1,0 +1,15 @@
+[package]
+name = "nowplaying-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-side JSON contract shared by the nowplaying server and dashboard"
+
+[dependencies]
+serde = { version = "1", features = [ "derive" ] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
