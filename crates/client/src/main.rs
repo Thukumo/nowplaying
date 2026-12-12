@@ -5,11 +5,16 @@ use anyhow::{Context, Result};
 use mpris::{PlaybackStatus, Player, PlayerFinder};
 use nowplaying_proto::{AdditionalInfo, Listen, SubmitRequest, TrackMetadata};
 
+mod mpris_events;
+
+use mpris_events::{SignalWatcher, Wake};
+
 struct Config {
     server: String,
     token: String,
     poll_seconds: u64,
     min_play_seconds: i64,
+    mpris_events: bool,
 }
 
 impl Config {
@@ -21,12 +26,20 @@ impl Config {
             token,
             poll_seconds: env_parse("NOWPLAYING_POLL_SECONDS").unwrap_or(5),
             min_play_seconds: env_parse("NOWPLAYING_MIN_PLAY_SECONDS").unwrap_or(15),
+            mpris_events: env_flag("NOWPLAYING_MPRIS_EVENTS"),
         })
     }
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
+/// Default-on boolean env flag; `0` and `false` disable it.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).map_or(true, |value| {
+        value != "0" && !value.eq_ignore_ascii_case("false")
+    })
 }
 
 fn unix_now() -> i64 {
@@ -412,10 +425,34 @@ fn main() -> Result<()> {
     let mut client = Client::new(http, config);
     let finder = PlayerFinder::new().context("cannot connect to the D-Bus session bus")?;
 
+    let mut watcher = if client.config.mpris_events {
+        match SignalWatcher::start() {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                eprintln!("nowplaying: MPRIS event watching disabled: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let poll_interval = Duration::from_secs(client.config.poll_seconds);
+
     let mut state = BridgeState::default();
 
     loop {
-        std::thread::sleep(Duration::from_secs(client.config.poll_seconds));
+        // Wake on MPRIS signals (seek, pause/resume, track change, player
+        // appearance/disappearance) with the periodic poll as a safety net.
+        let wake = watcher.as_ref().map(|watcher| watcher.wait(poll_interval));
+        match wake {
+            None => std::thread::sleep(poll_interval),
+            Some(Wake::Closed) => {
+                eprintln!("nowplaying: MPRIS signal watcher exited; falling back to polling");
+                watcher = None;
+                std::thread::sleep(poll_interval);
+            }
+            Some(Wake::Signal | Wake::Timeout) => {}
+        }
         // Retry queued scrobbles/stops before reading MPRIS, so new events are
         // appended behind older ones and ordering is preserved.
         client.flush_pending();
@@ -466,6 +503,7 @@ mod tests {
                 token: "test".to_string(),
                 poll_seconds: 5,
                 min_play_seconds: 15,
+                mpris_events: false,
             },
         )
     }
