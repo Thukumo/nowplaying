@@ -19,7 +19,14 @@
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.dbus ];
       };
-      hydration = pkgs.callPackage ./nix/hydration.nix { };
+      # The wasm-bindgen CLI must match the `wasm-bindgen` crate version in
+      # Cargo.lock, not whatever version the nixpkgs `wasm-bindgen-cli`
+      # attribute currently points at. This keeps nixpkgs updates from
+      # changing the CLI underneath the dashboard build.
+      wasmBindgenCli = import ./nix/wasm-bindgen-cli.nix { inherit pkgs; };
+      hydration = pkgs.callPackage ./nix/hydration.nix {
+        wasm-bindgen-cli = wasmBindgenCli;
+      };
       dashboard = pkgs.callPackage ./nix/package.nix {
         rustPlatform = pkgs.pkgsStatic.rustPlatform;
         pname = "nowplaying-dashboard";
@@ -35,6 +42,7 @@
         server = server;
         client = client;
         inherit hydration;
+        wasm-bindgen-cli = wasmBindgenCli;
         dashboard = dashboard;
         image = pkgs.callPackage ./nix/image.nix {
           pkg = server;
@@ -58,7 +66,7 @@
           pkg-config
           dbus
           lld
-          wasm-bindgen-cli
+          wasmBindgenCli
         ];
       };
 
