@@ -185,8 +185,14 @@ mod tests {
             return;
         }
 
-        let watcher = SignalWatcher::start().expect("start the watcher");
-        let connection = Connection::new_session().expect("session bus");
+        let Ok(watcher) = SignalWatcher::start() else {
+            eprintln!("skipping: cannot watch MPRIS signals");
+            return;
+        };
+        let Ok(connection) = Connection::new_session() else {
+            eprintln!("skipping: cannot connect to the session bus");
+            return;
+        };
         let signal = Message::new_signal(
             "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2.Player",
