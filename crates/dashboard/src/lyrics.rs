@@ -280,8 +280,11 @@ mod client {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use gloo_net::http::Request;
+    use leptos::leptos_dom::helpers::{set_timeout_with_handle, TimeoutHandle};
+    use web_sys::{AbortController, AbortSignal};
 
     use super::{rank, ApiTrack, Lyrics};
     use crate::{now_ms, NowPlaying};
@@ -298,6 +301,10 @@ mod client {
     const RETRY_BASE_MS: f64 = 5_000.0;
     /// Upper bound for the exponential backoff between transient retries.
     const RETRY_CAP_MS: f64 = 60_000.0;
+    /// Hard deadline for one whole LRCLIB attempt (both endpoints). Without it
+    /// a pending browser fetch would leave `IN_FLIGHT` set forever and the
+    /// first-load spinner would never resolve.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CACHE_ENTRIES: usize = 128;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,7 +339,9 @@ mod client {
     /// What a fetch attempt learned about a track.
     #[derive(Clone)]
     enum Cached {
-        /// Lyrics are available; never fetched again for this track.
+        /// Lyrics are available; kept for the whole session. LRCLIB
+        /// corrections are rare, so this is intentionally unbounded in time;
+        /// add a TTL here later if stale lyrics ever become a problem.
         Lyrics(Arc<Lyrics>),
         /// LRCLIB answered successfully but has nothing; re-check after the TTL.
         Empty,
@@ -445,7 +454,15 @@ mod client {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
-                cache.clear();
+                // Evict only the least recently fetched track instead of
+                // dropping the whole cache and re-querying everything.
+                let oldest = cache
+                    .iter()
+                    .min_by(|left, right| left.1.fetched_at.total_cmp(&right.1.fetched_at))
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    cache.remove(&oldest);
+                }
             }
             cache.insert(
                 key,
@@ -511,9 +528,37 @@ mod client {
         });
     }
 
-    /// Query LRCLIB. `Ok(None)` is a definitive "no lyrics"; `Err(Transient)`
-    /// means network trouble, a non-200 response, bad JSON or a 429.
+    /// Query LRCLIB with a shared deadline. `Ok(None)` is a definitive "no
+    /// lyrics"; `Err(Transient)` means network trouble, a non-200 response,
+    /// bad JSON, a 429 or the timeout firing.
     async fn network(track: &LyricsTrack) -> Result<Option<Lyrics>, Transient> {
+        let controller = AbortController::new().map_err(|_| Transient)?;
+        let signal = controller.signal();
+        // If the timer cannot be armed, continue without a deadline instead of
+        // failing the fetch outright.
+        let timeout = abort_after_timeout(&controller);
+
+        let result = network_with_signal(track, &signal).await;
+
+        // Cancel the timer when the request finishes first. This is safe even
+        // if it already fired.
+        if let Some(timeout) = timeout {
+            timeout.clear();
+        }
+        result
+    }
+
+    /// Abort both requests after [`REQUEST_TIMEOUT`]. The caller must
+    /// [`TimeoutHandle::clear`] the handle on completion; it has no `Drop`.
+    fn abort_after_timeout(controller: &AbortController) -> Option<TimeoutHandle> {
+        let controller = controller.clone();
+        set_timeout_with_handle(move || controller.abort(), REQUEST_TIMEOUT).ok()
+    }
+
+    async fn network_with_signal(
+        track: &LyricsTrack,
+        signal: &AbortSignal,
+    ) -> Result<Option<Lyrics>, Transient> {
         let mut fallback = None;
 
         if let Some(length) = track.length {
@@ -529,19 +574,26 @@ mod client {
             let response = Request::get("https://lrclib.net/api/get")
                 .query(params)
                 .header("Lrclib-Client", USER_AGENT)
+                .abort_signal(Some(signal))
                 .send()
-                .await
-                .map_err(|_| Transient)?;
-            if response.status() == 429 {
-                note_retry_after(&response.headers());
-                return Err(Transient);
-            }
-            if response.status() == 200 {
-                let api_track: ApiTrack = response.json().await.map_err(|_| Transient)?;
-                if api_track.has_lyrics() {
-                    return Ok(Some(api_track.into_lyrics()));
+                .await;
+
+            match response {
+                // 429 is endpoint-wide: abort instead of trying search.
+                Ok(response) if response.status() == 429 => {
+                    note_retry_after(&response.headers());
+                    return Err(Transient);
                 }
-                fallback = Some(api_track.into_lyrics());
+                Ok(response) if response.status() == 200 => {
+                    let api_track: ApiTrack = response.json().await.map_err(|_| Transient)?;
+                    if api_track.has_lyrics() {
+                        return Ok(Some(api_track.into_lyrics()));
+                    }
+                    fallback = Some(api_track.into_lyrics());
+                }
+                // Other statuses and transport errors fall through to search;
+                // the whole attempt is only transient if search fails too.
+                _ => {}
             }
         }
 
@@ -552,6 +604,7 @@ mod client {
         let response = Request::get("https://lrclib.net/api/search")
             .query(params)
             .header("Lrclib-Client", USER_AGENT)
+            .abort_signal(Some(signal))
             .send()
             .await
             .map_err(|_| Transient)?;
