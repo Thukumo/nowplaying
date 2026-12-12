@@ -24,6 +24,7 @@ struct AppState {
     token: String,
     clear_slack_secs: i64,
     clear_positionless: bool,
+    stale_secs: i64,
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -33,7 +34,20 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn is_expired(np: &NowPlaying, now: i64, slack_secs: i64, clear_positionless: bool) -> bool {
+fn is_expired(
+    np: &NowPlaying,
+    now: i64,
+    slack_secs: i64,
+    clear_positionless: bool,
+    stale_secs: i64,
+) -> bool {
+    // Clients that report a position refresh it every poll, playing or paused,
+    // so a silent one is dead. Positionless clients (for example plain
+    // ListenBrainz scrobblers) report once per track, so they are exempt and
+    // use the duration/grace policy below instead.
+    if stale_secs > 0 && np.position.is_some() && now - np.updated_at > stale_secs {
+        return true;
+    }
     if np.paused {
         return false;
     }
@@ -98,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
     let clear_positionless = std::env::var("NOWPLAYING_CLEAR_POSITIONLESS").map_or(true, |value| {
         value != "0" && !value.eq_ignore_ascii_case("false")
     });
+    let stale_secs = env_parse("NOWPLAYING_STALE_SECS").unwrap_or(300);
 
     let state = Arc::new(AppState {
         state: Mutex::new(match &data {
@@ -107,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         token,
         clear_slack_secs,
         clear_positionless,
+        stale_secs,
     });
 
     let app = Router::new()
@@ -218,6 +234,7 @@ async fn nowplaying(AxumState(state): AxumState<Arc<AppState>>) -> Response {
         unix_now(),
         state.clear_slack_secs,
         state.clear_positionless,
+        state.stale_secs,
     ) {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -248,6 +265,9 @@ async fn listens(
 mod tests {
     use super::*;
 
+    const SLACK: i64 = 10;
+    const STALE: i64 = 300;
+
     fn track(
         position: Option<f64>,
         started_at: i64,
@@ -272,33 +292,56 @@ mod tests {
     #[test]
     fn position_expires_near_the_end() {
         let np = track(Some(210.0), 1000, 1000, false, Some(212));
-        assert!(!is_expired(&np, 1000, 10, true));
-        assert!(is_expired(&np, 1012, 10, true));
+        assert!(!is_expired(&np, 1000, SLACK, true, STALE));
+        assert!(is_expired(&np, 1012, SLACK, true, STALE));
     }
 
     #[test]
-    fn paused_tracks_do_not_expire() {
-        let np = track(Some(999.0), 1000, 1000, true, Some(212));
-        assert!(!is_expired(&np, 2000, 10, true));
+    fn paused_tracks_do_not_expire_by_duration() {
+        // A live paused client keeps refreshing updated_at.
+        let np = track(Some(999.0), 1000, 2000, true, Some(212));
+        assert!(!is_expired(&np, 2000, SLACK, true, STALE));
+    }
+
+    #[test]
+    fn stale_paused_client_expires() {
+        let np = track(Some(50.0), 1000, 1000, true, Some(212));
+        assert!(!is_expired(&np, 1300, SLACK, true, STALE));
+        assert!(is_expired(&np, 1301, SLACK, true, STALE));
+    }
+
+    #[test]
+    fn stale_position_client_expires_with_unknown_duration() {
+        let np = track(Some(10.0), 1000, 1000, false, None);
+        assert!(!is_expired(&np, 1300, SLACK, true, STALE));
+        assert!(is_expired(&np, 1301, SLACK, true, STALE));
+    }
+
+    #[test]
+    fn stale_timeout_can_be_disabled() {
+        let np = track(Some(10.0), 1000, 1000, false, None);
+        assert!(!is_expired(&np, 99_999, SLACK, true, 0));
     }
 
     #[test]
     fn backward_seek_is_not_expired() {
         let np = track(Some(5.0), 1000, 1000, false, Some(212));
-        assert!(!is_expired(&np, 1015, 10, true));
+        assert!(!is_expired(&np, 1015, SLACK, true, STALE));
     }
 
     #[test]
     fn positionless_uses_grace() {
         let np = track(None, 0, 0, false, Some(212));
-        assert!(!is_expired(&np, 282, 10, true));
-        assert!(is_expired(&np, 283, 10, true));
-        assert!(!is_expired(&np, 283, 10, false));
+        assert!(!is_expired(&np, 282, SLACK, true, STALE));
+        assert!(is_expired(&np, 283, SLACK, true, STALE));
+        assert!(!is_expired(&np, 283, SLACK, false, STALE));
     }
 
     #[test]
-    fn unknown_duration_never_expires() {
-        let np = track(Some(999.0), 0, 0, false, None);
-        assert!(!is_expired(&np, 1000, 10, true));
+    fn positionless_unknown_duration_does_not_expire() {
+        // A plain ListenBrainz client reports once per track, so the staleness
+        // timeout must not apply to it.
+        let np = track(None, 1000, 1000, false, None);
+        assert!(!is_expired(&np, 1000 + 24 * 3600, SLACK, true, STALE));
     }
 }
