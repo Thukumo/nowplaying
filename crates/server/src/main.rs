@@ -14,11 +14,39 @@ use nowplaying_proto::SubmitRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::state::{unix_now, PlayStatus, State};
+use crate::state::{unix_now, NowPlaying, PlayStatus, State};
+
+const POSITIONLESS_GRACE_SECS: i64 = 60;
 
 struct AppState {
     state: Mutex<State>,
     token: String,
+    clear_slack_secs: i64,
+    clear_positionless: bool,
+}
+
+fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn is_expired(np: &NowPlaying, now: i64, slack_secs: i64, clear_positionless: bool) -> bool {
+    if np.status == PlayStatus::Paused {
+        return false;
+    }
+    let Some(duration) = np.duration.filter(|duration| *duration > 0) else {
+        return false;
+    };
+    let deadline = duration + slack_secs;
+
+    if let Some(position) = np.position {
+        let elapsed = (now - np.updated_at).max(0) as f64;
+        return position + elapsed >= deadline as f64;
+    }
+
+    clear_positionless && now - np.started_at > deadline + POSITIONLESS_GRACE_SECS
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -65,6 +93,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let clear_slack_secs = env_parse("NOWPLAYING_CLEAR_SLACK_SECS").unwrap_or(10);
+    let clear_positionless = std::env::var("NOWPLAYING_CLEAR_POSITIONLESS").map_or(true, |value| {
+        value != "0" && !value.eq_ignore_ascii_case("false")
+    });
 
     let state = Arc::new(AppState {
         state: Mutex::new(match &data {
@@ -72,6 +104,8 @@ async fn main() -> anyhow::Result<()> {
             None => State::new(),
         }),
         token,
+        clear_slack_secs,
+        clear_positionless,
     });
 
     let app = Router::new()
@@ -178,6 +212,14 @@ async fn nowplaying(AxumState(state): AxumState<Arc<AppState>>) -> Response {
     let Some(np) = state.state.lock().unwrap().latest_now_playing().cloned() else {
         return StatusCode::NO_CONTENT.into_response();
     };
+    if is_expired(
+        &np,
+        unix_now(),
+        state.clear_slack_secs,
+        state.clear_positionless,
+    ) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     json_response(
         StatusCode::OK,
         json!({
@@ -225,4 +267,67 @@ async fn listens(
         StatusCode::OK,
         json!({ "count": listens.len(), "listens": listens }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(
+        position: Option<f64>,
+        started_at: i64,
+        updated_at: i64,
+        paused: bool,
+        duration: Option<i64>,
+    ) -> NowPlaying {
+        NowPlaying {
+            origin: "test".to_string(),
+            origin_url: None,
+            artist: "artist".to_string(),
+            title: "title".to_string(),
+            album: None,
+            duration,
+            status: if paused {
+                PlayStatus::Paused
+            } else {
+                PlayStatus::Playing
+            },
+            position,
+            started_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn position_expires_near_the_end() {
+        let np = track(Some(210.0), 1000, 1000, false, Some(212));
+        assert!(!is_expired(&np, 1000, 10, true));
+        assert!(is_expired(&np, 1012, 10, true));
+    }
+
+    #[test]
+    fn paused_tracks_do_not_expire() {
+        let np = track(Some(999.0), 1000, 1000, true, Some(212));
+        assert!(!is_expired(&np, 2000, 10, true));
+    }
+
+    #[test]
+    fn backward_seek_is_not_expired() {
+        let np = track(Some(5.0), 1000, 1000, false, Some(212));
+        assert!(!is_expired(&np, 1015, 10, true));
+    }
+
+    #[test]
+    fn positionless_uses_grace() {
+        let np = track(None, 0, 0, false, Some(212));
+        assert!(!is_expired(&np, 282, 10, true));
+        assert!(is_expired(&np, 283, 10, true));
+        assert!(!is_expired(&np, 283, 10, false));
+    }
+
+    #[test]
+    fn unknown_duration_never_expires() {
+        let np = track(Some(999.0), 0, 0, false, None);
+        assert!(!is_expired(&np, 1000, 10, true));
+    }
 }
