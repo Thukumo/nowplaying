@@ -61,6 +61,9 @@ pub struct ListenRow {
 
 pub struct State {
     listens: VecDeque<ListenRow>,
+    // TODO: track now-playing per client/origin instead of globally. With this
+    // single slot, simultaneous clients overwrite each other's state and one
+    // client's stop can only be disambiguated by origin+title.
     now_playing: Option<NowPlaying>,
     log: Option<File>,
 }
@@ -115,27 +118,38 @@ impl State {
     /// The server keeps no history or extrapolation anchors of its own;
     /// freshness and position accuracy are the reporting client's job.
     pub fn report_now_playing(&mut self, listen: &Listen, now: i64) {
+        let origin = listen.origin();
+        let artist = listen.track_metadata.artist_name.clone();
+        let title = listen.track_metadata.track_name.clone();
+        let paused = listen
+            .track_metadata
+            .additional_info
+            .paused
+            .unwrap_or(false);
+
+        // The playback session is identified by reporter (origin) and title.
+        // Artist and album can be corrected while the same track is playing,
+        // so they are metadata, not identity.
+        let same_track = self
+            .now_playing
+            .as_ref()
+            .is_some_and(|np| np.origin == origin && np.title == title);
+
         if listen
             .track_metadata
             .additional_info
             .stopped
             .unwrap_or(false)
         {
-            self.now_playing = None;
+            // Only clear the report that is actually current. Another client's
+            // stop must not erase a different active client. This is still
+            // global state; a per-origin/client map is the long-term fix.
+            if same_track {
+                self.now_playing = None;
+            }
             return;
         }
-        let paused = listen
-            .track_metadata
-            .additional_info
-            .paused
-            .unwrap_or(false);
-        let origin = listen.origin();
-        let artist = listen.track_metadata.artist_name.clone();
-        let title = listen.track_metadata.track_name.clone();
-        let same_track = self
-            .now_playing
-            .as_ref()
-            .is_some_and(|np| np.origin == origin && np.artist == artist && np.title == title);
+
         self.now_playing = Some(NowPlaying {
             origin,
             origin_url: listen.track_metadata.additional_info.origin_url.clone(),
@@ -192,5 +206,120 @@ impl State {
 
     pub fn list_listens(&self, limit: usize) -> Vec<ListenRow> {
         self.listens.iter().rev().take(limit).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nowplaying_proto::{AdditionalInfo, TrackMetadata};
+
+    fn listen(
+        origin: &str,
+        artist: &str,
+        title: &str,
+        paused: bool,
+        stopped: bool,
+        position: Option<f64>,
+    ) -> Listen {
+        Listen {
+            listened_at: None,
+            track_metadata: TrackMetadata {
+                artist_name: artist.to_string(),
+                track_name: title.to_string(),
+                release_name: None,
+                additional_info: AdditionalInfo {
+                    duration: Some(200),
+                    duration_ms: None,
+                    music_service_name: Some(origin.to_string()),
+                    media_player: None,
+                    origin_url: None,
+                    position,
+                    paused: paused.then_some(true),
+                    stopped: stopped.then_some(true),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn stop_only_clears_the_matching_report() {
+        let mut state = State::new();
+        state.report_now_playing(
+            &listen("player-a", "artist-a", "track-a", false, false, None),
+            100,
+        );
+
+        state.report_now_playing(
+            &listen("player-b", "artist-b", "track-b", false, true, None),
+            101,
+        );
+        assert!(state.latest_now_playing().is_some());
+
+        state.report_now_playing(
+            &listen("player-a", "artist-a", "track-a", false, true, None),
+            102,
+        );
+        assert!(state.latest_now_playing().is_none());
+    }
+
+    #[test]
+    fn artist_correction_keeps_the_session() {
+        let mut state = State::new();
+        state.report_now_playing(
+            &listen("player-a", "artist", "track-a", false, false, Some(10.0)),
+            100,
+        );
+        state.report_now_playing(
+            &listen(
+                "player-a",
+                "artist feat. someone",
+                "track-a",
+                false,
+                false,
+                Some(20.0),
+            ),
+            110,
+        );
+
+        let np = state.latest_now_playing().expect("now playing");
+        assert_eq!(np.artist, "artist feat. someone");
+        assert_eq!(np.started_at, 100);
+        assert_eq!(np.position, Some(20.0));
+    }
+
+    #[test]
+    fn title_change_starts_a_new_session() {
+        let mut state = State::new();
+        state.report_now_playing(
+            &listen("player-a", "artist", "track-a", false, false, None),
+            100,
+        );
+        state.report_now_playing(
+            &listen("player-a", "artist", "track-b", false, false, None),
+            150,
+        );
+
+        let np = state.latest_now_playing().expect("now playing");
+        assert_eq!(np.title, "track-b");
+        assert_eq!(np.started_at, 150);
+    }
+
+    #[test]
+    fn pause_updates_status_and_position() {
+        let mut state = State::new();
+        state.report_now_playing(
+            &listen("player-a", "artist", "track-a", false, false, Some(50.0)),
+            100,
+        );
+        state.report_now_playing(
+            &listen("player-a", "artist", "track-a", true, false, Some(74.0)),
+            120,
+        );
+
+        let np = state.latest_now_playing().expect("now playing");
+        assert_eq!(np.status, PlayStatus::Paused);
+        assert_eq!(np.started_at, 100);
+        assert_eq!(np.position, Some(74.0));
     }
 }

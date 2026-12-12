@@ -224,6 +224,9 @@ impl BridgeState {
         // some players set origin_url (and friends) a moment after the track
         // starts; refresh the metadata we store, and report the current
         // position every poll so the dashboard can follow seeks and pauses.
+        // Artist/title are metadata: the player can correct them mid-track.
+        track.artist.clone_from(&info.artist);
+        track.title.clone_from(&info.title);
         track.url.clone_from(&info.url);
         track.album.clone_from(&info.album);
         track.length_secs = info.length_secs;
