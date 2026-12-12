@@ -13,6 +13,7 @@ use leptos::html::{
 use leptos::prelude::*;
 use leptos::tachys::html::doctype;
 use leptos::tachys::view::any_view::AnyView;
+use nowplaying_api::{Listen, NowPlaying};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -26,21 +27,6 @@ fn now_ms() -> f64 {
         .map_or(0.0, |performance| performance.now())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NowPlaying {
-    pub origin: String,
-    pub origin_url: Option<String>,
-    pub artist: String,
-    pub title: String,
-    pub album: Option<String>,
-    pub length: Option<i64>,
-    pub paused: bool,
-    pub updated_at: i64,
-    pub started_at: i64,
-    #[serde(default)]
-    pub position: Option<f64>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LyricView {
     pub previous: Option<String>,
@@ -48,18 +34,6 @@ pub struct LyricView {
     pub next: Option<String>,
     pub instrumental: bool,
     pub progress: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Listen {
-    pub listened_at: i64,
-    pub artist: String,
-    pub title: String,
-    pub album: Option<String>,
-    pub duration: Option<i64>,
-    pub played_seconds: Option<i64>,
-    pub origin: String,
-    pub origin_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -209,6 +183,11 @@ fn listens_view(listens: Vec<Listen>) -> AnyView {
     .into_any()
 }
 
+// TODO(word-level lyrics): `lyrics::strip_word_timing` intentionally drops the
+// `<mm:ss.xx>` word timings LRCLIB provides, so the highlight below is only an
+// approximation: it splits the current line by character count based on the
+// line-level progress. Word-level karaoke sync is a TODO; implement it by
+// keeping the word timings and rendering one span per word here.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -334,21 +313,67 @@ pub fn App() -> impl IntoView {
                 .as_ref()
                 .map(lyrics::LyricsTrack::from_nowplaying);
 
-            if track != last_track.get_untracked() {
+            let changed = track != last_track.get_untracked();
+            if changed {
                 last_track.set(track.clone());
-                if let Some(track) = track {
-                    let current = generation.get_untracked().wrapping_add(1);
-                    generation.set(current);
-                    loading_lyrics.set(true);
+                generation.set(generation.get_untracked().wrapping_add(1));
+
+                // Reuse a cached answer immediately (including when a stale
+                // fetch settled after the track changed away and back).
+                let cached = track.as_ref().and_then(lyrics::cached_answer);
+                lyrics_state.set(match &cached {
+                    Some(lyrics::CachedAnswer::Lyrics(lyrics)) => Some(Arc::clone(lyrics)),
+                    Some(lyrics::CachedAnswer::Empty) | None => None,
+                });
+                loading_lyrics.set(track.is_some() && cached.is_none());
+            }
+
+            // This effect re-runs on every 1 s data refresh, so gate the fetch
+            // instead of spawning a task each tick. A retry is due only while
+            // nothing is displayed and the per-track cache/backoff allows it.
+            // Background retries keep the current content on screen and never
+            // flip the loading indicator back on.
+            if let Some(track) = track {
+                // A stale fetch may have filled the cache after the generation
+                // guard rejected its result (e.g. A -> B -> A). Adopt a cached
+                // answer whenever nothing is displayed; a cached "no lyrics"
+                // needs no state change.
+                if !loading_lyrics.get_untracked() && lyrics_state.get_untracked().is_none() {
+                    if let Some(lyrics::CachedAnswer::Lyrics(lyrics)) =
+                        lyrics::cached_answer(&track)
+                    {
+                        lyrics_state.set(Some(lyrics));
+                    }
+                }
+
+                let retry_due = !changed
+                    && !loading_lyrics.get_untracked()
+                    && lyrics_state.get_untracked().is_none();
+                if (changed || retry_due) && lyrics::should_fetch(&track) {
+                    let current = generation.get_untracked();
                     leptos::task::spawn_local(async move {
-                        let fetched = lyrics::fetch(track).await;
-                        if generation.get_untracked() == current {
-                            lyrics_state.set(fetched);
-                            loading_lyrics.set(false);
+                        match lyrics::fetch(track).await {
+                            lyrics::Outcome::Settled(fetched) => {
+                                // Generation guard: a stale result must never
+                                // overwrite a newer track.
+                                if generation.get_untracked() == current {
+                                    lyrics_state.set(fetched);
+                                    loading_lyrics.set(false);
+                                }
+                            }
+                            lyrics::Outcome::Retry => {
+                                // Stop the initial spinner but keep whatever is
+                                // already shown; the gate retries later.
+                                if generation.get_untracked() == current {
+                                    loading_lyrics.set(false);
+                                }
+                            }
                         }
                     });
-                } else {
-                    lyrics_state.set(None);
+                } else if changed {
+                    // Nothing cached and no fetch allowed (for example an
+                    // endpoint-wide 429): show "No lyrics found" rather than
+                    // spinning until the retry gate opens.
                     loading_lyrics.set(false);
                 }
             }
@@ -436,20 +461,17 @@ const LYRICS_CSS: &str = ".lyrics{margin:.5rem 0;line-height:1.6}\
 
 /// Full document shell. `HydrationScripts` adds the loader for the WASM build
 /// of [`App`], so the page hydrates from the resource data serialized here.
+///
+/// `build.rs` refuses to build the server without a hydration bundle, so this
+/// is never an SSR-only page.
 #[allow(clippy::must_use_candidate)]
 pub fn shell(options: &LeptosOptions) -> impl IntoView {
-    #[cfg(dashboard_assets)]
     let hydration = HydrationScripts(
         HydrationScriptsProps::builder()
             .options(options.clone())
             .build(),
     )
     .into_any();
-    #[cfg(not(dashboard_assets))]
-    let hydration = {
-        let _ = options;
-        ().into_any()
-    };
 
     let head = head().child((
         meta().charset("utf-8"),
@@ -616,21 +638,16 @@ async fn fetch_listens(
     api_url: &str,
     limit: u64,
 ) -> Result<Vec<Listen>, ServerFnError> {
-    #[derive(Deserialize)]
-    struct Listens {
-        listens: Vec<Listen>,
-    }
-
     let url = format!("{api_url}/api/v1/listens?limit={limit}");
-    let body: Listens = client.get(&url).send().await?.json().await?;
+    let body: nowplaying_api::Listens = client.get(&url).send().await?.json().await?;
     Ok(body.listens)
 }
 
 /// wasm-bindgen output, embedded into the server binary by `build.rs`.
-#[cfg(dashboard_assets)]
+#[cfg(not(target_arch = "wasm32"))]
 pub static HYDRATE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/dashboard.js"));
 
-#[cfg(dashboard_assets)]
+#[cfg(not(target_arch = "wasm32"))]
 pub static HYDRATE_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dashboard_bg.wasm"));
 
 /// Browser entry point: hydrate the server-rendered app.

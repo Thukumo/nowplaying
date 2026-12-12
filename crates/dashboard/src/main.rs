@@ -9,7 +9,6 @@ use axum::{
 use leptos::prelude::*;
 use nowplaying_dashboard::shell;
 
-#[cfg(dashboard_assets)]
 use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -40,7 +39,6 @@ async fn security_headers(request: Request<Body>, next: axum::middleware::Next) 
     response
 }
 
-#[cfg(dashboard_assets)]
 fn make_etag(bytes: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
 
@@ -49,7 +47,6 @@ fn make_etag(bytes: &[u8]) -> String {
     format!("\"{:016x}\"", hasher.finish())
 }
 
-#[cfg(dashboard_assets)]
 fn asset_response(
     headers: &HeaderMap,
     content_type: &'static str,
@@ -75,7 +72,6 @@ fn asset_response(
         .into_response()
 }
 
-#[cfg(dashboard_assets)]
 async fn hydrate_js(headers: HeaderMap) -> Response {
     static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let etag = ETAG.get_or_init(|| make_etag(nowplaying_dashboard::HYDRATE_JS.as_bytes()));
@@ -88,7 +84,6 @@ async fn hydrate_js(headers: HeaderMap) -> Response {
     )
 }
 
-#[cfg(dashboard_assets)]
 async fn hydrate_wasm(headers: HeaderMap) -> Response {
     static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let etag = ETAG.get_or_init(|| make_etag(nowplaying_dashboard::HYDRATE_WASM));
@@ -112,17 +107,11 @@ async fn main() -> anyhow::Result<()> {
     let bind =
         std::env::var("NOWPLAYING_DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
 
-    #[allow(unused_mut)]
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/", get(render))
-        .route("/api/{*fn_name}", post(leptos_axum::handle_server_fns));
-
-    #[cfg(dashboard_assets)]
-    {
-        router = router
-            .route("/pkg/dashboard.js", get(hydrate_js))
-            .route("/pkg/dashboard_bg.wasm", get(hydrate_wasm));
-    }
+        .route("/api/{*fn_name}", post(leptos_axum::handle_server_fns))
+        .route("/pkg/dashboard.js", get(hydrate_js))
+        .route("/pkg/dashboard_bg.wasm", get(hydrate_wasm));
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("nowplaying-dashboard listening on {bind}");

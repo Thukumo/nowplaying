@@ -27,6 +27,11 @@ impl Lyrics {
         count.checked_sub(1)
     }
 
+    /// A successful response that carries no lyrics at all.
+    const fn is_empty(&self) -> bool {
+        !self.instrumental && self.synced.is_empty() && self.plain.is_empty()
+    }
+
     pub fn view_at(&self, position: f64, duration: Option<i64>) -> LyricView {
         if self.instrumental {
             return LyricView {
@@ -126,6 +131,11 @@ fn parse_lrc(text: &str) -> Vec<LrcLine> {
     lines
 }
 
+// TODO(word-level lyrics): LRCLIB also returns per-word timings as
+// `<mm:ss.xx>` tags inside each line. We intentionally parse them away for now
+// and keep only line-level sync; word-level karaoke highlighting is a TODO.
+// Until then `crate::split_at_progress` approximates the sung part of a line
+// by character count, not by the actual word timings.
 fn strip_word_timing(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
@@ -148,6 +158,17 @@ fn sanitize(text: &str) -> String {
         .to_string()
 }
 
+/// Parse an LRC timestamp such as `mm:ss.xx` or `mm:ss` into a [`Duration`].
+///
+/// There is a known ambiguity in the three-part form. `[00:03:25]` fits both
+/// `hh:mm:ss` (3 m 25 s) and the old LRC dialect `mm:ss:xx` where the last
+/// field is centiseconds (3.25 s). When the third field has at most two digits
+/// and there is no fractional part we deliberately choose the legacy
+/// `mm:ss:xx` reading, matching the files that use it. As a consequence a true
+/// `hh:mm:ss` timestamp whose seconds field is two digits and which has no
+/// fraction cannot be expressed; write it with a fraction (for example
+/// `[00:03:25.00]`) to get the hours interpretation. Tags that do not match
+/// either shape are ignored by [`parse_lrc`].
 fn parse_timestamp(raw: &str) -> Option<Duration> {
     let raw = raw.trim();
     if raw.is_empty()
@@ -171,6 +192,8 @@ fn parse_timestamp(raw: &str) -> Option<Duration> {
     }
 
     let (hours, minutes, seconds, extra_nanos) = match third {
+        // Legacy LRC dialect: `[mm:ss:xx]` with centiseconds in the last
+        // field. See the doc comment for the `hh:mm:ss` ambiguity.
         Some(third) if fraction.is_none() && third.len() <= 2 => {
             (0, first, second, third.parse::<u64>().ok()? * 10_000_000)
         }
@@ -268,7 +291,13 @@ mod client {
         env!("CARGO_PKG_VERSION"),
         " (https://github.com/Thukumo/nowplaying)"
     );
+    /// A definitive "LRCLIB has no lyrics" answer is re-checked after this
+    /// long, so a track that gains lyrics later is picked up while it plays.
     const EMPTY_TTL_MS: f64 = 60_000.0;
+    /// First delay after a transient failure; doubled on every further failure.
+    const RETRY_BASE_MS: f64 = 5_000.0;
+    /// Upper bound for the exponential backoff between transient retries.
+    const RETRY_CAP_MS: f64 = 60_000.0;
     const MAX_CACHE_ENTRIES: usize = 128;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,42 +329,119 @@ mod client {
         }
     }
 
+    /// What a fetch attempt learned about a track.
+    #[derive(Clone)]
+    enum Cached {
+        /// Lyrics are available; never fetched again for this track.
+        Lyrics(Arc<Lyrics>),
+        /// LRCLIB answered successfully but has nothing; re-check after the TTL.
+        Empty,
+        /// Transient failure; allow a retry once `retry_at` has passed.
+        Failed { failures: u32, retry_at: f64 },
+    }
+
     struct CacheEntry {
         fetched_at: f64,
-        lyrics: Option<Arc<Lyrics>>,
+        value: Cached,
     }
+
+    /// Result of a fetch attempt, used to drive the lyric panel.
+    pub(crate) enum Outcome {
+        /// A definitive answer was cached: `Some` lyrics, or `None` for
+        /// "LRCLIB has no lyrics".
+        Settled(Option<Arc<Lyrics>>),
+        /// A transient failure was cached; the track will be retried later.
+        Retry,
+    }
+
+    /// Marker for a transient LRCLIB failure (network error, non-200, bad
+    /// JSON or HTTP 429).
+    struct Transient;
 
     thread_local! {
         static CACHE: RefCell<HashMap<String, CacheEntry>> = RefCell::new(HashMap::new());
         static RETRY_UNTIL: Cell<Option<f64>> = const { Cell::new(None) };
+        static IN_FLIGHT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
-    pub(crate) async fn fetch(track: LyricsTrack) -> Option<Arc<Lyrics>> {
+    /// Cheap gate for the 1 s polling effect: is a network request worth
+    /// starting right now? This avoids spawning a task every second while a
+    /// fresh cache entry or a retry backoff still applies.
+    ///
+    /// Retry policy per track:
+    /// - lyrics cached: never fetch again.
+    /// - successful empty: re-check after [`EMPTY_TTL_MS`].
+    /// - transient failure: retry with exponential backoff (5 s, 10 s, 20 s,
+    ///   40 s, then 60 s); HTTP 429 additionally sets the endpoint-wide
+    ///   `Retry-After` gate below.
+    pub(crate) fn should_fetch(track: &LyricsTrack) -> bool {
         let key = track.key();
-        if let Some(entry) = cached(&key) {
-            if entry.lyrics.is_some() || now_ms() - entry.fetched_at < EMPTY_TTL_MS {
-                return entry.lyrics;
-            }
+        if IN_FLIGHT.with(|slot| slot.borrow().as_deref() == Some(key.as_str())) {
+            return false;
         }
+        // A 429 applies to LRCLIB as a whole, not just this track.
         if retry_limited() {
-            return None;
+            return false;
         }
+        match cached(&key) {
+            Some(entry) => match entry.value {
+                Cached::Lyrics(_) => false,
+                Cached::Empty => now_ms() - entry.fetched_at >= EMPTY_TTL_MS,
+                Cached::Failed { retry_at, .. } => now_ms() >= retry_at,
+            },
+            None => true,
+        }
+    }
 
-        let lyrics = network(&track).await.map(Arc::new);
-        store(key, lyrics.clone());
-        lyrics
+    pub(crate) async fn fetch(track: LyricsTrack) -> Outcome {
+        let key = track.key();
+        note_in_flight(&key);
+
+        let outcome = match network(&track).await {
+            Ok(Some(lyrics)) if !lyrics.is_empty() => {
+                let lyrics = Arc::new(lyrics);
+                store(key.clone(), Cached::Lyrics(Arc::clone(&lyrics)));
+                Outcome::Settled(Some(lyrics))
+            }
+            Ok(_) => {
+                store(key.clone(), Cached::Empty);
+                Outcome::Settled(None)
+            }
+            Err(Transient) => {
+                store_failure(key.clone());
+                Outcome::Retry
+            }
+        };
+
+        clear_in_flight(&key);
+        outcome
+    }
+
+    /// A definitive answer already in the cache, so a revisited track can be
+    /// shown immediately without a round-trip.
+    pub(crate) enum CachedAnswer {
+        Lyrics(Arc<Lyrics>),
+        Empty,
+    }
+
+    pub(crate) fn cached_answer(track: &LyricsTrack) -> Option<CachedAnswer> {
+        match cached(&track.key()).map(|entry| entry.value) {
+            Some(Cached::Lyrics(lyrics)) => Some(CachedAnswer::Lyrics(lyrics)),
+            Some(Cached::Empty) => Some(CachedAnswer::Empty),
+            Some(Cached::Failed { .. }) | None => None,
+        }
     }
 
     fn cached(key: &str) -> Option<CacheEntry> {
         CACHE.with(|cache| {
             cache.borrow().get(key).map(|entry| CacheEntry {
                 fetched_at: entry.fetched_at,
-                lyrics: entry.lyrics.clone(),
+                value: entry.value.clone(),
             })
         })
     }
 
-    fn store(key: String, lyrics: Option<Arc<Lyrics>>) {
+    fn store(key: String, value: Cached) {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
@@ -345,9 +451,49 @@ mod client {
                 key,
                 CacheEntry {
                     fetched_at: now_ms(),
-                    lyrics,
+                    value,
                 },
             );
+        });
+    }
+
+    /// Record a transient failure, keeping the per-track failure count so the
+    /// backoff grows until it reaches [`RETRY_CAP_MS`].
+    fn store_failure(key: String) {
+        let failures =
+            CACHE.with(
+                |cache| match cache.borrow().get(&key).map(|entry| &entry.value) {
+                    Some(Cached::Failed { failures, .. }) => failures.saturating_add(1),
+                    _ => 1,
+                },
+            );
+        store(
+            key,
+            Cached::Failed {
+                failures,
+                retry_at: now_ms() + retry_delay(failures),
+            },
+        );
+    }
+
+    /// 5 s, 10 s, 20 s, 40 s, then 60 s for any further failure.
+    fn retry_delay(failures: u32) -> f64 {
+        let exponent = failures.saturating_sub(1).min(4);
+        (RETRY_BASE_MS * f64::from(1u32 << exponent)).min(RETRY_CAP_MS)
+    }
+
+    fn note_in_flight(key: &str) {
+        IN_FLIGHT.with(|slot| *slot.borrow_mut() = Some(key.to_string()));
+    }
+
+    /// Clear the slot only if it still belongs to this fetch, so a stale task
+    /// finishing late cannot unblock a newer track's fetch.
+    fn clear_in_flight(key: &str) {
+        IN_FLIGHT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_deref() == Some(key) {
+                *slot = None;
+            }
         });
     }
 
@@ -365,7 +511,9 @@ mod client {
         });
     }
 
-    async fn network(track: &LyricsTrack) -> Option<Lyrics> {
+    /// Query LRCLIB. `Ok(None)` is a definitive "no lyrics"; `Err(Transient)`
+    /// means network trouble, a non-200 response, bad JSON or a 429.
+    async fn network(track: &LyricsTrack) -> Result<Option<Lyrics>, Transient> {
         let mut fallback = None;
 
         if let Some(length) = track.length {
@@ -383,15 +531,15 @@ mod client {
                 .header("Lrclib-Client", USER_AGENT)
                 .send()
                 .await
-                .ok()?;
+                .map_err(|_| Transient)?;
             if response.status() == 429 {
                 note_retry_after(&response.headers());
-                return fallback;
+                return Err(Transient);
             }
             if response.status() == 200 {
-                let api_track: ApiTrack = response.json().await.ok()?;
+                let api_track: ApiTrack = response.json().await.map_err(|_| Transient)?;
                 if api_track.has_lyrics() {
-                    return Some(api_track.into_lyrics());
+                    return Ok(Some(api_track.into_lyrics()));
                 }
                 fallback = Some(api_track.into_lyrics());
             }
@@ -406,39 +554,101 @@ mod client {
             .header("Lrclib-Client", USER_AGENT)
             .send()
             .await
-            .ok()?;
+            .map_err(|_| Transient)?;
         if response.status() == 429 {
             note_retry_after(&response.headers());
-            return fallback;
+            return Err(Transient);
         }
         if response.status() != 200 {
-            return fallback;
+            return Err(Transient);
         }
-        let results: Vec<ApiTrack> = response.json().await.ok()?;
+        let results: Vec<ApiTrack> = response.json().await.map_err(|_| Transient)?;
         let wanted = track.length.map(|duration| duration as f64);
         let best = results
             .into_iter()
             .filter(ApiTrack::has_lyrics)
             .min_by(|left, right| rank(left, wanted).cmp(&rank(right, wanted)));
 
-        best.map(ApiTrack::into_lyrics).or(fallback)
+        Ok(best.map(ApiTrack::into_lyrics).or(fallback))
     }
 }
 
 #[cfg(feature = "hydrate")]
-pub(crate) use client::{fetch, LyricsTrack};
+pub(crate) use client::{cached_answer, fetch, should_fetch, CachedAnswer, LyricsTrack, Outcome};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_lrc() {
+    fn parses_lrc_with_line_level_timestamps() {
         let lines = parse_lrc("[ar:Someone]\n[00:01.50]hello\n[00:03:25][00:04.00]world\n");
         assert_eq!(lines.len(), 3);
         assert!((lines[0].at - 1.5).abs() < f64::EPSILON);
+        // `[00:03:25]` uses the legacy centisecond dialect, see below.
         assert!((lines[1].at - 3.25).abs() < f64::EPSILON);
         assert_eq!(lines[2].text, "world");
+    }
+
+    #[test]
+    fn parses_timestamp_mm_ss_fraction() {
+        assert_eq!(
+            parse_timestamp("00:01.50"),
+            Some(Duration::from_millis(1_500))
+        );
+        assert_eq!(
+            parse_timestamp("03:04.25"),
+            Some(Duration::from_millis(184_250))
+        );
+        assert_eq!(parse_timestamp("00:00"), Some(Duration::from_secs(0)));
+    }
+
+    #[test]
+    fn parses_timestamp_legacy_centiseconds() {
+        // Old LRC dialect: `[mm:ss:xx]` where the last field is centiseconds.
+        assert_eq!(
+            parse_timestamp("00:03:25"),
+            Some(Duration::from_millis(3_250))
+        );
+        assert_eq!(
+            parse_timestamp("01:02:99"),
+            Some(Duration::from_millis(62_990))
+        );
+    }
+
+    #[test]
+    fn three_part_timestamp_without_fraction_is_legacy() {
+        // `[01:02:03]` is intentionally `mm:ss:xx` (62.03 s), not `hh:mm:ss`
+        // (3723 s). This is the documented ambiguity of the legacy dialect;
+        // add a fraction to get the hours interpretation instead.
+        assert_eq!(
+            parse_timestamp("01:02:03"),
+            Some(Duration::from_millis(62_030))
+        );
+    }
+
+    #[test]
+    fn parses_timestamp_hours_with_fraction() {
+        assert_eq!(
+            parse_timestamp("01:02:03.50"),
+            Some(Duration::from_millis(3_723_500))
+        );
+        assert_eq!(
+            parse_timestamp("00:00:00.25"),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_timestamp_tags() {
+        assert_eq!(parse_timestamp("ar:Someone"), None);
+        assert_eq!(parse_timestamp(""), None);
+        assert_eq!(parse_timestamp("1:2:3:4"), None);
+        assert_eq!(parse_timestamp("00:xx"), None);
+        assert_eq!(parse_timestamp("-1:02"), None);
+
+        let lines = parse_lrc("[ar:Someone]\n[00:xx]bad\n[99:99:99:99]also bad\n");
+        assert!(lines.is_empty());
     }
 
     #[test]

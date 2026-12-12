@@ -42,12 +42,14 @@ console_error_panic_hook = { version = "0.1", optional = true }
 gloo-net = { version = "0.6", optional = true }
 leptos = { version = "0.8.23", default-features = false }
 leptos_axum = { version = "0.8.10", optional = true }
+nowplaying-api = { path = "../api" }
 reqwest = { version = "0.12", default-features = false, features = [ "json", "rustls-tls" ], optional = true }
 serde = { version = "1", features = [ "derive" ] }
 tokio = { version = "1", features = [ "macros", "net", "rt-multi-thread", "sync" ], optional = true }
-# Pinned to the wasm-bindgen CLI version in the pinned nixpkgs, which
-# `nix/hydration.nix` uses. web-sys pulls wasm-bindgen transitively, so it has
-# to be pinned to the matching version as well.
+# The CLI is selected from this lockfile version by
+# `nix/wasm-bindgen-cli.nix`, so the crate pin must stay in sync with
+# Cargo.lock. web-sys pulls wasm-bindgen transitively, so it has to be pinned
+# to the matching version as well.
 wasm-bindgen = { version = "=0.2.121", optional = true }
 web-sys = { version = "=0.3.98", features = [ "Performance", "Window" ], optional = true }
 

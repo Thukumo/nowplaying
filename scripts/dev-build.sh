@@ -6,7 +6,7 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-dist="$root/target/dev-hydration"
+dist="$root/crates/dashboard/dist"
 
 cargo build \
   -p nowplaying-dashboard \
