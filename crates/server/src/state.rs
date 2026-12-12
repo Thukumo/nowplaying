@@ -170,6 +170,25 @@ impl State {
     pub fn list_listens(&self, limit: usize) -> Vec<Listen> {
         self.listens.iter().rev().take(limit).cloned().collect()
     }
+
+    /// Whether a listen with the same effective identity is already in the
+    /// recent history. `single` submissions use this to make client retries
+    /// idempotent: `listened_at` is the client's playback start time, so a
+    /// retry carries the same value while a genuine re-listen does not.
+    pub fn contains_listen(
+        &self,
+        listened_at: i64,
+        origin: &str,
+        artist: &str,
+        title: &str,
+    ) -> bool {
+        self.listens.iter().rev().any(|row| {
+            row.listened_at == listened_at
+                && row.origin == origin
+                && row.artist == artist
+                && row.title == title
+        })
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +285,21 @@ mod tests {
         let np = state.latest_now_playing().expect("now playing");
         assert_eq!(np.title, "track-b");
         assert_eq!(np.started_at, 150);
+    }
+
+    #[test]
+    fn detects_duplicate_listens_for_retry() {
+        let mut state = State::new();
+        state.insert_listen(
+            &listen("player-a", "artist-a", "track-a", false, false, None),
+            100,
+            Some(30),
+        );
+
+        assert!(state.contains_listen(100, "player-a", "artist-a", "track-a"));
+        assert!(!state.contains_listen(101, "player-a", "artist-a", "track-a"));
+        assert!(!state.contains_listen(100, "player-b", "artist-a", "track-a"));
+        assert!(!state.contains_listen(100, "player-a", "artist-a", "track-b"));
     }
 
     #[test]

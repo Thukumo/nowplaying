@@ -214,6 +214,19 @@ async fn submit_listens(
                 None
             };
             for listen in &request.payload {
+                // A retry of the same `single` submission is identified by its
+                // playback start time plus the track identity; skip it instead
+                // of adding a duplicate row. Imports are not deduplicated.
+                if request.listen_type == "single"
+                    && state.contains_listen(
+                        listen.listened_at.unwrap_or(now),
+                        &listen.origin(),
+                        &listen.track_metadata.artist_name,
+                        &listen.track_metadata.track_name,
+                    )
+                {
+                    continue;
+                }
                 state.insert_listen(listen, now, played_seconds);
             }
             ok()
