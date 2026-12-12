@@ -39,8 +39,6 @@ pub struct NowPlaying {
     pub started_at: i64,
     #[serde(default)]
     pub position: Option<f64>,
-    #[serde(default)]
-    pub progress: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,7 +117,16 @@ fn track_label(
     }
 }
 
-fn now_playing_view(nowplaying: Option<NowPlaying>) -> AnyView {
+#[allow(clippy::cast_precision_loss)]
+fn now_playing_view(
+    nowplaying: Option<NowPlaying>,
+    position: RwSignal<f64>,
+    position_ready: RwSignal<bool>,
+) -> AnyView {
+    let initial_position = nowplaying
+        .as_ref()
+        .and_then(|nowplaying| nowplaying.position)
+        .unwrap_or(0.0);
     let Some(NowPlaying {
         origin,
         origin_url,
@@ -129,12 +136,30 @@ fn now_playing_view(nowplaying: Option<NowPlaying>) -> AnyView {
         length,
         paused,
         updated_at,
-        progress,
         ..
     }) = nowplaying
     else {
         return p().child("Nothing is playing.").into_any();
     };
+
+    // The bar and the lyric highlight share `position_now`. The server position
+    // is only the seed for SSR and each 1 s data refresh.
+    let bar = length.filter(|length| *length > 0).map(|length| {
+        let initial_progress = (initial_position / length as f64).clamp(0.0, 1.0);
+        (move || {
+            let progress = if position_ready.get() {
+                (position.get() / length as f64).clamp(0.0, 1.0)
+            } else {
+                initial_progress
+            };
+            div().class("song-progress").child(
+                div()
+                    .class("song-fill")
+                    .attr("style", format!("width:{:.1}%", progress * 100.0)),
+            )
+        })
+        .into_any()
+    });
 
     (
         dl().child((
@@ -148,13 +173,7 @@ fn now_playing_view(nowplaying: Option<NowPlaying>) -> AnyView {
             dt().child("Updated"),
             dd().child(fmt_jst(updated_at)),
         )),
-        length.map(|_| {
-            div().class("song-progress").child(
-                div()
-                    .class("song-fill")
-                    .attr("style", format!("width:{:.1}%", progress * 100.0)),
-            )
-        }),
+        bar,
     )
         .into_any()
 }
@@ -261,7 +280,12 @@ fn lyrics_section(
     .into_any()
 }
 
-fn dashboard(data: DashboardData, lyrics_section: AnyView) -> AnyView {
+fn dashboard(
+    data: DashboardData,
+    lyrics_section: AnyView,
+    position: RwSignal<f64>,
+    position_ready: RwSignal<bool>,
+) -> AnyView {
     let DashboardData {
         nowplaying,
         listens,
@@ -269,7 +293,7 @@ fn dashboard(data: DashboardData, lyrics_section: AnyView) -> AnyView {
 
     (
         h1().child("Now Playing"),
-        now_playing_view(nowplaying),
+        now_playing_view(nowplaying, position, position_ready),
         h2().child("Lyrics"),
         lyrics_section,
         h2().child("Recent"),
@@ -286,6 +310,7 @@ pub fn App() -> impl IntoView {
     let lyrics_state = RwSignal::new(None::<Arc<lyrics::Lyrics>>);
     let loading_lyrics = RwSignal::new(true);
     let position_now = RwSignal::new(0.0);
+    let position_ready = RwSignal::new(false);
 
     // Lyrics are fetched by the browser directly from LRCLIB. The server never
     // sees or caches lyric text, so it is not a lyrics proxy.
@@ -333,12 +358,12 @@ pub fn App() -> impl IntoView {
                 base_position.set(position);
                 base_time.set(now_ms());
                 playing.set(!nowplaying.paused);
-                if nowplaying.paused {
-                    position_now.set(position);
-                }
+                position_now.set(position);
+                position_ready.set(true);
             } else {
                 playing.set(false);
                 position_now.set(0.0);
+                position_ready.set(false);
             }
         });
 
@@ -388,7 +413,7 @@ pub fn App() -> impl IntoView {
                             data.nowplaying.clone(),
                             position_now,
                         );
-                        dashboard(data, section)
+                        dashboard(data, section, position_now, position_ready)
                     }
                     Some(Err(error)) => p()
                         .child(format!("nowplaying dashboard: {error}"))
@@ -406,7 +431,7 @@ const LYRICS_CSS: &str = ".lyrics{margin:.5rem 0;line-height:1.6}\
 .lyric-sung{color:#e91e63}\
 .lyric-unsung{color:#999}\
 .song-progress{height:.35rem;width:50%;background:#ddd;margin:.5rem 0}\
-.song-fill{height:100%;background:#555;transition:width 1s linear}\
+.song-fill{height:100%;background:#555}\
 .lyrics.instrumental{color:#666}";
 
 /// Full document shell. `HydrationScripts` adds the loader for the WASM build
@@ -483,7 +508,6 @@ fn advance_position(data: &mut DashboardData, elapsed: f64) {
     *position += elapsed;
     if let Some(length) = nowplaying.length.filter(|length| *length > 0) {
         *position = position.min(length as f64);
-        nowplaying.progress = (*position / length as f64).clamp(0.0, 1.0);
     }
 }
 
@@ -536,7 +560,6 @@ fn playback_position(nowplaying: &NowPlaying) -> f64 {
 ///
 /// Leptos serializes the resolved resource, so the browser build hydrates with
 /// these values and does not call this function again.
-#[allow(clippy::cast_precision_loss)]
 #[server(endpoint = "get_dashboard")]
 pub async fn get_dashboard() -> Result<DashboardData, ServerFnError> {
     let config = server_config();
@@ -565,9 +588,6 @@ pub async fn get_dashboard() -> Result<DashboardData, ServerFnError> {
     if let Some(nowplaying) = data.nowplaying.as_mut() {
         let position = playback_position(nowplaying);
         nowplaying.position = Some(position);
-        if let Some(length) = nowplaying.length.filter(|length| *length > 0) {
-            nowplaying.progress = (position / length as f64).clamp(0.0, 1.0);
-        }
     }
 
     *config.cache.lock().unwrap() = Some((std::time::Instant::now(), data.clone()));
