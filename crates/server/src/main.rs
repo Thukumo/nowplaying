@@ -199,17 +199,19 @@ async fn submit_listens(
                 return err(StatusCode::BAD_REQUEST, "payload is empty");
             }
             let now = unix_now();
+            let stale_secs = state.stale_secs;
             let mut state = state.state.lock().unwrap();
-            // how long the current now playing occupied the slot, measured
-            // from its first report until this scrobble
+            // how long the reporter's matching session occupied the slot,
+            // measured from its first report until this scrobble. A report
+            // that has gone stale is not used, so a delayed retry cannot
+            // produce a huge played_seconds.
             let played_seconds = if request.listen_type == "single" {
                 let listen = &request.payload[0];
-                state.latest_now_playing().and_then(|np| {
-                    (np.origin == listen.origin()
-                        && np.artist == listen.track_metadata.artist_name
-                        && np.title == listen.track_metadata.track_name)
-                        .then(|| (now - np.started_at).max(0))
-                })
+                state
+                    .now_playing_for(&listen.origin())
+                    .filter(|np| np.title == listen.track_metadata.track_name)
+                    .filter(|np| stale_secs == 0 || now - np.updated_at <= stale_secs)
+                    .map(|np| (now - np.started_at).max(0))
             } else {
                 None
             };
@@ -239,18 +241,19 @@ async fn submit_listens(
 }
 
 async fn nowplaying(AxumState(state): AxumState<Arc<AppState>>) -> Response {
-    let Some(np) = state.state.lock().unwrap().latest_now_playing().cloned() else {
+    let now = unix_now();
+    let slack = state.clear_slack_secs;
+    let positionless = state.clear_positionless;
+    let stale_secs = state.stale_secs;
+    let np = {
+        let mut state = state.state.lock().unwrap();
+        state
+            .select_now_playing(|np| is_expired(np, now, slack, positionless, stale_secs))
+            .cloned()
+    };
+    let Some(np) = np else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if is_expired(
-        &np,
-        unix_now(),
-        state.clear_slack_secs,
-        state.clear_positionless,
-        state.stale_secs,
-    ) {
-        return StatusCode::NO_CONTENT.into_response();
-    }
     json_response(StatusCode::OK, np)
 }
 
