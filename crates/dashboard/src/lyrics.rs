@@ -13,6 +13,15 @@ use crate::LyricView;
 struct LrcLine {
     at: f64,
     text: String,
+    /// Word start offsets (seconds after `at`) and their character counts.
+    /// Empty when the line has no `<mm:ss.xx>` word tags.
+    words: Vec<Word>,
+}
+
+#[derive(Clone)]
+struct Word {
+    offset: f64,
+    chars: usize,
 }
 
 pub struct Lyrics {
@@ -53,6 +62,13 @@ impl Lyrics {
             } else {
                 ((position - line.at) / span).clamp(0.0, 1.0)
             };
+            // With word timings we know the exact sung character count. Without
+            // them the UI falls back to the line-level `progress`.
+            let sung = if line.words.is_empty() {
+                None
+            } else {
+                Some(sung_chars((position - line.at).max(0.0), &line.words))
+            };
 
             return LyricView {
                 previous: index.checked_sub(1).map(|i| self.synced[i].text.clone()),
@@ -60,6 +76,7 @@ impl Lyrics {
                 next: self.synced.get(index + 1).map(|next| next.text.clone()),
                 instrumental: false,
                 progress,
+                sung,
             };
         }
 
@@ -81,11 +98,38 @@ impl Lyrics {
                 next: self.plain.get(index + 1).cloned(),
                 instrumental: false,
                 progress: scaled.fract().clamp(0.0, 1.0),
+                sung: None,
             };
         }
 
         LyricView::default()
     }
+}
+
+/// How many characters of `text` are sung at `position` (seconds after the
+/// line start), using word start offsets. A word is filled proportionally over
+/// the gap to the next word; the last word uses a short fixed fill so a long
+/// instrumental tail does not make it crawl.
+fn sung_chars(position: f64, words: &[Word]) -> usize {
+    const LAST_WORD_FILL_SECS: f64 = 0.5;
+
+    let mut total = 0;
+    for (index, word) in words.iter().enumerate() {
+        let end = words
+            .get(index + 1)
+            .map_or(word.offset + LAST_WORD_FILL_SECS, |next| next.offset);
+        if position >= end {
+            total += word.chars;
+        } else if position > word.offset {
+            let span = (end - word.offset).max(0.01);
+            let fraction = ((position - word.offset) / span).clamp(0.0, 1.0);
+            total += (word.chars as f64 * fraction).floor() as usize;
+            break;
+        } else {
+            break;
+        }
+    }
+    total
 }
 
 fn parse_plain(text: &str) -> Vec<String> {
@@ -112,14 +156,20 @@ fn parse_lrc(text: &str) -> Vec<LrcLine> {
                 stamps.push(at.as_secs_f64());
             }
         }
-        let words = sanitize(&strip_word_timing(rest.trim()));
-        if words.is_empty() {
+        let content = rest.trim();
+        if content.is_empty() || stamps.is_empty() {
             continue;
         }
+
+        // Word tags are relative to the line's first timestamp. A line with
+        // several `[mm:ss.xx]` stamps (a repeated chorus line) reuses the same
+        // relative word offsets.
+        let (line_text, words) = split_word_timings(content, stamps[0]);
         for at in stamps {
             lines.push(LrcLine {
                 at,
-                text: words.clone(),
+                text: line_text.clone(),
+                words: words.clone(),
             });
         }
     }
@@ -131,23 +181,81 @@ fn parse_lrc(text: &str) -> Vec<LrcLine> {
     lines
 }
 
-// TODO(word-level lyrics): LRCLIB also returns per-word timings as
-// `<mm:ss.xx>` tags inside each line. We intentionally parse them away for now
-// and keep only line-level sync; word-level karaoke highlighting is a TODO.
-// Until then `crate::split_at_progress` approximates the sung part of a line
-// by character count, not by the actual word timings.
-fn strip_word_timing(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+/// Split a line into plain text and `<mm:ss.xx>`-tagged word segments.
+///
+/// The returned offsets are relative to `anchor`, the line's first timestamp.
+/// Untagged text before the first tag starts at offset zero; text between a
+/// tag and the next tag belongs to that tag. A malformed tag contributes its
+/// text but no timing.
+fn split_word_timings(content: &str, anchor: f64) -> (String, Vec<Word>) {
+    let mut text = String::with_capacity(content.len());
+    let mut words: Vec<Word> = Vec::new();
+    let mut saw_tag = false;
+    let mut rest = content;
+
+    while let Some(open) = rest.find('<') {
+        let (plain, tail) = rest.split_at(open);
+        if !plain.is_empty() {
+            let plain = sanitize_segment(plain);
+            text.push_str(&plain);
+            if saw_tag {
+                if let Some(last) = words.last_mut() {
+                    last.chars += plain.chars().count();
+                }
+            } else {
+                words.push(Word {
+                    offset: 0.0,
+                    chars: plain.chars().count(),
+                });
+            }
+        }
+
+        let Some(close) = tail.find('>') else {
+            // Not a tag after all; keep the rest as ordinary text.
+            let plain = sanitize_segment(tail);
+            text.push_str(&plain);
+            if let Some(last) = words.last_mut() {
+                last.chars += plain.chars().count();
+            }
+            rest = "";
+            break;
+        };
+        let at = parse_timestamp(&tail[1..close]);
+        rest = &tail[close + 1..];
+
+        let next = rest.find('<').unwrap_or(rest.len());
+        let (segment, remainder) = rest.split_at(next);
+        let segment = sanitize_segment(segment);
+        text.push_str(&segment);
+        let chars = segment.chars().count();
+
+        if let Some(at) = at {
+            words.push(Word {
+                offset: at.as_secs_f64() - anchor,
+                chars,
+            });
+            saw_tag = true;
+        } else if let Some(last) = words.last_mut() {
+            last.chars += chars;
+        } else {
+            words.push(Word { offset: 0.0, chars });
+        }
+        rest = remainder;
+    }
+
+    if !rest.is_empty() {
+        let plain = sanitize_segment(rest);
+        text.push_str(&plain);
+        if let Some(last) = words.last_mut() {
+            last.chars += plain.chars().count();
         }
     }
-    out.trim().to_string()
+
+    if !saw_tag {
+        // No usable word timings: let the UI use line-level progress.
+        words.clear();
+    }
+    (text, words)
 }
 
 fn sanitize(text: &str) -> String {
@@ -156,6 +264,14 @@ fn sanitize(text: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Sanitise a word segment without trimming, so character counts in the
+/// concatenated line still line up with the highlight offsets.
+fn sanitize_segment(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 /// Parse an LRC timestamp such as `mm:ss.xx` or `mm:ss` into a [`Duration`].
@@ -718,5 +834,61 @@ mod tests {
         assert_eq!(view.current.as_deref(), Some("second"));
         assert_eq!(view.previous.as_deref(), Some("first"));
         assert_eq!(view.next.as_deref(), Some("third"));
+        assert_eq!(view.sung, None);
+    }
+
+    #[test]
+    fn parses_word_timings() {
+        let lines = parse_lrc("[00:10.00]<00:10.00>Hello <00:10.50>world\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].chars, 6); // "Hello "
+        assert!((lines[0].words[0].offset - 0.0).abs() < f64::EPSILON);
+        assert_eq!(lines[0].words[1].chars, 5); // "world"
+        assert!((lines[0].words[1].offset - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn word_timings_drive_the_sung_count() {
+        let lyrics = Lyrics {
+            synced: parse_lrc("[00:10.00]<00:10.00>Hello <00:10.50>world\n"),
+            plain: Vec::new(),
+            instrumental: false,
+        };
+
+        let view = lyrics.view_at(10.25, Some(20));
+        assert_eq!(view.current.as_deref(), Some("Hello world"));
+        assert_eq!(view.sung, Some(3)); // half of "Hello "
+
+        let view = lyrics.view_at(10.5, Some(20));
+        assert_eq!(view.sung, Some(6)); // "Hello "
+
+        let view = lyrics.view_at(10.75, Some(20));
+        assert_eq!(view.sung, Some(8)); // "Hello wo"
+
+        let view = lyrics.view_at(11.0, Some(20));
+        assert_eq!(view.sung, Some(11)); // "Hello world"
+    }
+
+    #[test]
+    fn repeated_line_timestamps_reuse_word_offsets() {
+        let lines = parse_lrc("[00:01.00][00:05.00]<00:01.50>a<00:02.00>b\n");
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].at - 1.0).abs() < f64::EPSILON);
+        assert!((lines[1].at - 5.0).abs() < f64::EPSILON);
+        for line in &lines {
+            assert_eq!(line.words.len(), 2);
+            assert!((line.words[0].offset - 0.5).abs() < f64::EPSILON);
+            assert!((line.words[1].offset - 1.0).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn malformed_word_tags_keep_text_and_fall_back() {
+        let lines = parse_lrc("[00:01.00]Hello <bad>world\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello world");
+        assert!(lines[0].words.is_empty());
     }
 }

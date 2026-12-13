@@ -34,6 +34,11 @@ pub struct LyricView {
     pub next: Option<String>,
     pub instrumental: bool,
     pub progress: f64,
+    /// Exact number of sung characters in `current`, derived from the LRC
+    /// `<mm:ss.xx>` word timings. None when the line has no word timings, in
+    /// which case `progress` is used as a character-count approximation.
+    #[serde(default)]
+    pub sung: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,11 +200,9 @@ fn listens_view(listens: Vec<Listen>) -> AnyView {
     .into_any()
 }
 
-// TODO(word-level lyrics): `lyrics::strip_word_timing` intentionally drops the
-// `<mm:ss.xx>` word timings LRCLIB provides, so the highlight below is only an
-// approximation: it splits the current line by character count based on the
-// line-level progress. Word-level karaoke sync is a TODO; implement it by
-// keeping the word timings and rendering one span per word here.
+// Fallback for lines without `<mm:ss.xx>` word timings: approximate the sung
+// part by character count from the line-level progress. `lyrics_view` uses the
+// exact `LyricView::sung` count when the LRC file provides word timings.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -213,6 +216,15 @@ fn split_at_progress(text: &str, progress: f64) -> (String, String) {
         chars[..split].iter().collect(),
         chars[split..].iter().collect(),
     )
+}
+
+/// Split a string at a character index (not a byte index).
+fn split_at_index(text: &str, index: usize) -> (String, String) {
+    let byte = text
+        .char_indices()
+        .nth(index)
+        .map_or(text.len(), |(offset, _)| offset);
+    (text[..byte].to_string(), text[byte..].to_string())
 }
 
 fn lyrics_view(lyrics: Option<LyricView>) -> AnyView {
@@ -231,7 +243,10 @@ fn lyrics_view(lyrics: Option<LyricView>) -> AnyView {
         return p().class("lyrics").child("No lyrics found").into_any();
     };
 
-    let (sung, unsung) = split_at_progress(&current, lyrics.progress);
+    let (sung, unsung) = lyrics.sung.map_or_else(
+        || split_at_progress(&current, lyrics.progress),
+        |index| split_at_index(&current, index),
+    );
 
     div()
         .class("lyrics")
