@@ -14,8 +14,10 @@ struct LrcLine {
     at: f64,
     text: String,
     /// Word start offsets (seconds after `at`) and their character counts.
-    /// Empty when the line has no `<mm:ss.xx>` word tags.
+    /// Empty when the line has no usable word timings.
     words: Vec<Word>,
+    /// Line end relative to `at`, when the source provides it (`lyricsfile`).
+    end: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -67,7 +69,11 @@ impl Lyrics {
             let sung = if line.words.is_empty() {
                 None
             } else {
-                Some(sung_chars((position - line.at).max(0.0), &line.words))
+                Some(sung_chars(
+                    (position - line.at).max(0.0),
+                    &line.words,
+                    line.end,
+                ))
             };
 
             return LyricView {
@@ -108,16 +114,21 @@ impl Lyrics {
 
 /// How many characters of `text` are sung at `position` (seconds after the
 /// line start), using word start offsets. A word is filled proportionally over
-/// the gap to the next word; the last word uses a short fixed fill so a long
-/// instrumental tail does not make it crawl.
-fn sung_chars(position: f64, words: &[Word]) -> usize {
+/// the gap to the next word; the last word uses the line end when the source
+/// provides one (`lyricsfile`), otherwise a short fixed fill.
+fn sung_chars(position: f64, words: &[Word], line_end: Option<f64>) -> usize {
     const LAST_WORD_FILL_SECS: f64 = 0.5;
 
     let mut total = 0;
     for (index, word) in words.iter().enumerate() {
-        let end = words
-            .get(index + 1)
-            .map_or(word.offset + LAST_WORD_FILL_SECS, |next| next.offset);
+        let end = words.get(index + 1).map_or_else(
+            || {
+                line_end.map_or(word.offset + LAST_WORD_FILL_SECS, |end| {
+                    end.max(word.offset)
+                })
+            },
+            |next| next.offset,
+        );
         if position >= end {
             total += word.chars;
         } else if position > word.offset {
@@ -170,6 +181,7 @@ fn parse_lrc(text: &str) -> Vec<LrcLine> {
                 at,
                 text: line_text.clone(),
                 words: words.clone(),
+                end: None,
             });
         }
     }
@@ -181,6 +193,61 @@ fn parse_lrc(text: &str) -> Vec<LrcLine> {
     lines
 }
 
+/// Parse LRCLIB's `lyricsfile` YAML into the same line model as LRC.
+///
+/// The file contains `lines[].words[].start_ms`. Word timings are only kept
+/// when a line has at least two segments and the segments reconstruct the
+/// displayed text exactly; otherwise the line falls back to line-level
+/// progress. This matters because some submissions mark a whole line as a
+/// single "word", which carries no per-word information.
+fn parse_lyricsfile(text: &str) -> Option<Vec<LrcLine>> {
+    let docs = yaml_rust2::YamlLoader::load_from_str(text).ok()?;
+    let lines = docs.first()?["lines"].as_vec()?;
+    let mut out = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let Some(line_text) = line["text"].as_str() else {
+            continue;
+        };
+        let Some(start_ms) = line["start_ms"].as_i64() else {
+            continue;
+        };
+        let end = line["end_ms"]
+            .as_i64()
+            .map(|end| (end - start_ms).max(0) as f64 / 1000.0);
+
+        let mut words = Vec::new();
+        let mut joined = String::new();
+        if let Some(raw_words) = line["words"].as_vec() {
+            for word in raw_words {
+                let Some(word_text) = word["text"].as_str() else {
+                    continue;
+                };
+                let Some(word_start) = word["start_ms"].as_i64() else {
+                    continue;
+                };
+                words.push(Word {
+                    offset: (word_start - start_ms).max(0) as f64 / 1000.0,
+                    chars: word_text.chars().count(),
+                });
+                joined.push_str(word_text);
+            }
+        }
+
+        if words.len() < 2 || joined != line_text {
+            words.clear();
+        }
+
+        out.push(LrcLine {
+            at: start_ms as f64 / 1000.0,
+            text: line_text.to_string(),
+            words,
+            end,
+        });
+    }
+
+    Some(out)
+}
 /// Split a line into plain text and `<mm:ss.xx>`-tagged word segments.
 ///
 /// The returned offsets are relative to `anchor`, the line's first timestamp.
@@ -340,11 +407,24 @@ struct ApiTrack {
     instrumental: Option<bool>,
     plain_lyrics: Option<String>,
     synced_lyrics: Option<String>,
+    #[serde(default)]
+    has_word_sync: Option<bool>,
+    #[serde(default)]
+    lyricsfile: Option<String>,
 }
 
 impl ApiTrack {
+    fn has_word_lyrics(&self) -> bool {
+        self.has_word_sync.unwrap_or(false)
+            && self
+                .lyricsfile
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    }
+
     fn has_lyrics(&self) -> bool {
         self.instrumental.unwrap_or(false)
+            || self.has_word_lyrics()
             || self
                 .synced_lyrics
                 .as_deref()
@@ -356,8 +436,17 @@ impl ApiTrack {
     }
 
     fn into_lyrics(self) -> Lyrics {
+        let synced = if self.has_word_lyrics() {
+            self.lyricsfile
+                .as_deref()
+                .and_then(parse_lyricsfile)
+                .filter(|lines| !lines.is_empty())
+        } else {
+            None
+        };
         Lyrics {
-            synced: parse_lrc(self.synced_lyrics.as_deref().unwrap_or_default()),
+            synced: synced
+                .unwrap_or_else(|| parse_lrc(self.synced_lyrics.as_deref().unwrap_or_default())),
             plain: self
                 .plain_lyrics
                 .as_deref()
@@ -369,20 +458,22 @@ impl ApiTrack {
 }
 
 fn rank(track: &ApiTrack, wanted: Option<f64>) -> (u8, u64) {
-    let kind = if track
+    let kind = if track.has_word_lyrics() {
+        0
+    } else if track
         .synced_lyrics
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty())
     {
-        0
+        1
     } else if track
         .plain_lyrics
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty())
     {
-        1
-    } else {
         2
+    } else {
+        3
     };
     let diff = match (wanted, track.duration) {
         (Some(wanted), Some(found)) => (wanted - found).abs().round() as u64,
@@ -702,10 +793,16 @@ mod client {
                 }
                 Ok(response) if response.status() == 200 => {
                     let api_track: ApiTrack = response.json().await.map_err(|_| Transient)?;
-                    if api_track.has_lyrics() {
+                    // A word-sync entry is the best possible result.
+                    if api_track.has_word_lyrics() {
                         return Ok(Some(api_track.into_lyrics()));
                     }
-                    fallback = Some(api_track.into_lyrics());
+                    if api_track.has_lyrics() {
+                        // Keep line-level lyrics as a fallback, but still try
+                        // search: another submission of the same track may
+                        // carry word sync.
+                        fallback = Some(api_track.into_lyrics());
+                    }
                 }
                 // Other statuses and transport errors fall through to search;
                 // the whole attempt is only transient if search fails too.
@@ -717,21 +814,27 @@ mod client {
             ("track_name", track.title.clone()),
             ("artist_name", track.artist.clone()),
         ];
-        let response = Request::get("https://lrclib.net/api/search")
+        let response = match Request::get("https://lrclib.net/api/search")
             .query(params)
             .header("Lrclib-Client", USER_AGENT)
             .abort_signal(Some(signal))
             .send()
             .await
-            .map_err(|_| Transient)?;
+        {
+            Ok(response) => response,
+            Err(_) => return settle(fallback),
+        };
         if response.status() == 429 {
             note_retry_after(&response.headers());
-            return Err(Transient);
+            return settle(fallback);
         }
         if response.status() != 200 {
-            return Err(Transient);
+            return settle(fallback);
         }
-        let results: Vec<ApiTrack> = response.json().await.map_err(|_| Transient)?;
+        let results: Vec<ApiTrack> = match response.json().await {
+            Ok(results) => results,
+            Err(_) => return settle(fallback),
+        };
         let wanted = track.length.map(|duration| duration as f64);
         let best = results
             .into_iter()
@@ -739,6 +842,12 @@ mod client {
             .min_by(|left, right| rank(left, wanted).cmp(&rank(right, wanted)));
 
         Ok(best.map(ApiTrack::into_lyrics).or(fallback))
+    }
+
+    /// Use already-fetched lyrics when a later request fails, so a 429 or a
+    /// transient search error does not hide the line-level result.
+    fn settle(fallback: Option<Lyrics>) -> Result<Option<Lyrics>, Transient> {
+        fallback.map_or(Err(Transient), |lyrics| Ok(Some(lyrics)))
     }
 }
 
@@ -890,5 +999,112 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Hello world");
         assert!(lines[0].words.is_empty());
+    }
+
+    const WORD_YAML: &str = "\
+version: '1.0'
+metadata:
+  title: test
+  artist: test
+  duration_ms: 20000
+  instrumental: false
+lines:
+- text: Hello world
+  start_ms: 10000
+  end_ms: 12000
+  words:
+  - text: 'Hello '
+    start_ms: 10000
+  - text: world
+    start_ms: 11500
+";
+
+    fn api_track(
+        synced: Option<&str>,
+        has_word_sync: bool,
+        lyricsfile: Option<&str>,
+        duration: Option<f64>,
+    ) -> ApiTrack {
+        ApiTrack {
+            duration,
+            instrumental: None,
+            plain_lyrics: None,
+            synced_lyrics: synced.map(str::to_string),
+            has_word_sync: Some(has_word_sync),
+            lyricsfile: lyricsfile.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn parses_lyricsfile_words() {
+        let lines = parse_lyricsfile(WORD_YAML).expect("valid lyricsfile");
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].at - 10.0).abs() < f64::EPSILON);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].end, Some(2.0));
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].chars, 6); // "Hello "
+        assert!((lines[0].words[0].offset - 0.0).abs() < f64::EPSILON);
+        assert_eq!(lines[0].words[1].chars, 5); // "world"
+        assert!((lines[0].words[1].offset - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn lyricsfile_word_timings_drive_the_sung_count() {
+        let lyrics = Lyrics {
+            synced: parse_lyricsfile(WORD_YAML).expect("valid lyricsfile"),
+            plain: Vec::new(),
+            instrumental: false,
+        };
+
+        assert_eq!(lyrics.view_at(10.0, Some(20)).sung, Some(0));
+        assert_eq!(lyrics.view_at(11.0, Some(20)).sung, Some(4));
+        assert_eq!(lyrics.view_at(11.5, Some(20)).sung, Some(6));
+        assert_eq!(lyrics.view_at(11.75, Some(20)).sung, Some(8));
+        assert_eq!(lyrics.view_at(12.0, Some(20)).sung, Some(11));
+    }
+
+    #[test]
+    fn single_word_lines_fall_back_to_line_progress() {
+        let yaml = "\
+lines:
+- text: whole line
+  start_ms: 0
+  end_ms: 3000
+  words:
+  - text: whole line
+    start_ms: 0
+";
+        let lines = parse_lyricsfile(yaml).expect("valid lyricsfile");
+        assert_eq!(lines[0].text, "whole line");
+        assert_eq!(lines[0].end, Some(3.0));
+        assert!(lines[0].words.is_empty());
+    }
+
+    #[test]
+    fn invalid_lyricsfile_is_rejected() {
+        assert!(parse_lyricsfile("lines: [").is_none());
+        assert!(parse_lyricsfile("").is_none());
+    }
+
+    #[test]
+    fn rank_prefers_word_sync_entries() {
+        let line = api_track(Some("[00:10.00]Hello"), false, None, Some(10.0));
+        let word = api_track(Some("[00:10.00]Hello"), true, Some(WORD_YAML), Some(10.0));
+        assert!(rank(&word, Some(10.0)) < rank(&line, Some(10.0)));
+    }
+
+    #[test]
+    fn into_lyrics_uses_lyricsfile_when_available() {
+        let track = api_track(
+            Some("[00:10.00]fallback"),
+            true,
+            Some(WORD_YAML),
+            Some(20.0),
+        );
+        let lyrics = track.into_lyrics();
+        assert_eq!(lyrics.synced.len(), 1);
+        assert_eq!(lyrics.synced[0].text, "Hello world");
+        assert_eq!(lyrics.synced[0].words.len(), 2);
     }
 }

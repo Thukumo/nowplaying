@@ -46,6 +46,7 @@ nowplaying-api = { path = "../api" }
 reqwest = { version = "0.12", default-features = false, features = [ "json", "rustls-tls" ], optional = true }
 serde = { version = "1", features = [ "derive" ] }
 tokio = { version = "1", features = [ "macros", "net", "rt-multi-thread", "sync" ], optional = true }
+yaml-rust2 = "0.10"
 # The CLI is selected from this lockfile version by
 # `nix/wasm-bindgen-cli.nix`, so the crate pin must stay in sync with
 # Cargo.lock. web-sys pulls wasm-bindgen transitively, so it has to be pinned
