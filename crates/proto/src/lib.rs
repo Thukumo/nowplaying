@@ -43,6 +43,12 @@ pub struct AdditionalInfo {
     pub paused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<bool>,
+    /// How long the client occupied the now playing slot for this listen,
+    /// stamped when the scrobble was generated so a delayed retry keeps the
+    /// original duration. Older clients omit it; the server then falls back
+    /// to its own session timing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played_seconds: Option<i64>,
 }
 
 impl AdditionalInfo {

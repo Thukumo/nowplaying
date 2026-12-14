@@ -49,8 +49,10 @@ pub struct Listen {
     pub title: String,
     pub album: Option<String>,
     pub duration: Option<i64>,
-    /// How long the track occupied the now playing slot, measured server-side
-    /// from the first report to the scrobble. None for imported/foreign rows.
+    /// How long the track occupied the now playing slot. Newer clients stamp
+    /// this when generating the scrobble so delayed delivery does not change
+    /// it; older clients fall back to server-side measurement from the first
+    /// report to the scrobble. None for imported/foreign rows.
     pub played_seconds: Option<i64>,
     pub origin: String,
     pub origin_url: Option<String>,

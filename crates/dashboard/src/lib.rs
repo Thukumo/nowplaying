@@ -528,7 +528,7 @@ pub fn shell(options: &LeptosOptions) -> impl IntoView {
     ));
     let body = body().child(App());
 
-    (doctype("html"), html().lang("ja").child((head, body)))
+    (doctype("html"), html().lang("en").child((head, body)))
 }
 
 #[cfg(feature = "ssr")]

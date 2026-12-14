@@ -224,7 +224,13 @@ impl State {
     }
 
     pub fn list_listens(&self, limit: usize) -> Vec<Listen> {
-        self.listens.iter().rev().take(limit).cloned().collect()
+        // Order by the listen time rather than arrival time: a scrobble that
+        // was retried after a network outage must not appear newer than
+        // listens that were recorded while it was pending.
+        let mut listens: Vec<Listen> = self.listens.iter().cloned().collect();
+        listens.sort_by_key(|listen| std::cmp::Reverse(listen.listened_at));
+        listens.truncate(limit);
+        listens
     }
 
     /// Whether a listen with the same effective identity is already in the
@@ -275,6 +281,7 @@ mod tests {
                     position,
                     paused: paused.then_some(true),
                     stopped: stopped.then_some(true),
+                    played_seconds: None,
                 },
             },
         }
@@ -441,5 +448,27 @@ mod tests {
     fn select_without_reports_is_empty() {
         let mut state = State::new();
         assert!(state.select_now_playing(|_| false).is_none());
+    }
+
+    #[test]
+    fn list_listens_sorts_by_listen_time_not_arrival() {
+        let mut state = State::new();
+        let mut newer = listen("player-a", "artist-a", "track-a", false, false, None);
+        newer.listened_at = Some(200);
+        state.insert_listen(&newer, 1_000, None);
+
+        let mut older = listen("player-a", "artist-a", "track-b", false, false, None);
+        older.listened_at = Some(100);
+        state.insert_listen(&older, 1_010, None);
+
+        let listens = state.list_listens(10);
+        assert_eq!(
+            listens
+                .iter()
+                .map(|listen| listen.listened_at)
+                .collect::<Vec<_>>(),
+            [200, 100]
+        );
+        assert_eq!(state.list_listens(1)[0].listened_at, 200);
     }
 }

@@ -169,6 +169,25 @@ async fn validate_token(
     )
 }
 
+fn scrobble_played_seconds(
+    state: &State,
+    listen: &nowplaying_proto::Listen,
+    now: i64,
+    stale_secs: i64,
+) -> Option<i64> {
+    // Prefer the client's measurement taken when the scrobble was generated:
+    // delivery may be delayed by the retry queue, which would otherwise make
+    // the server-side measurement depend on when the request arrived.
+    if let Some(played) = listen.track_metadata.additional_info.played_seconds {
+        return Some(played.max(0));
+    }
+    state
+        .now_playing_for(&listen.origin())
+        .filter(|np| np.title == listen.track_metadata.track_name)
+        .filter(|np| stale_secs == 0 || now - np.updated_at <= stale_secs)
+        .map(|np| (now - np.started_at).max(0))
+}
+
 #[allow(clippy::significant_drop_tightening)]
 async fn submit_listens(
     AxumState(state): AxumState<Arc<AppState>>,
@@ -201,20 +220,6 @@ async fn submit_listens(
             let now = unix_now();
             let stale_secs = state.stale_secs;
             let mut state = state.state.lock().unwrap();
-            // how long the reporter's matching session occupied the slot,
-            // measured from its first report until this scrobble. A report
-            // that has gone stale is not used, so a delayed retry cannot
-            // produce a huge played_seconds.
-            let played_seconds = if request.listen_type == "single" {
-                let listen = &request.payload[0];
-                state
-                    .now_playing_for(&listen.origin())
-                    .filter(|np| np.title == listen.track_metadata.track_name)
-                    .filter(|np| stale_secs == 0 || now - np.updated_at <= stale_secs)
-                    .map(|np| (now - np.started_at).max(0))
-            } else {
-                None
-            };
             for listen in &request.payload {
                 // A retry of the same `single` submission is identified by its
                 // playback start time plus the track identity; skip it instead
@@ -229,6 +234,14 @@ async fn submit_listens(
                 {
                     continue;
                 }
+                // How long the reporter's matching session occupied the slot.
+                // Newer clients stamp this at generation time; for older
+                // clients fall back to the server-side session timing.
+                let played_seconds = if request.listen_type == "single" {
+                    scrobble_played_seconds(&state, listen, now, stale_secs)
+                } else {
+                    None
+                };
                 state.insert_listen(listen, now, played_seconds);
             }
             ok()
@@ -359,5 +372,52 @@ mod tests {
         // timeout must not apply to it.
         let np = track(None, 1000, 1000, false, None);
         assert!(!is_expired(&np, 1000 + 24 * 3600, SLACK, true, STALE));
+    }
+
+    fn submitted_listen(
+        origin: &str,
+        title: &str,
+        listened_at: Option<i64>,
+        played_seconds: Option<i64>,
+    ) -> nowplaying_proto::Listen {
+        nowplaying_proto::Listen {
+            listened_at,
+            track_metadata: nowplaying_proto::TrackMetadata {
+                artist_name: "artist".to_string(),
+                track_name: title.to_string(),
+                release_name: None,
+                additional_info: nowplaying_proto::AdditionalInfo {
+                    music_service_name: Some(origin.to_string()),
+                    played_seconds,
+                    ..nowplaying_proto::AdditionalInfo::default()
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn client_played_seconds_wins_over_delayed_arrival() {
+        let mut state = State::new();
+        state.report_now_playing(&submitted_listen("player-a", "track-a", None, None), 1_000);
+        let listen = submitted_listen("player-a", "track-a", Some(1_000), Some(42));
+        assert_eq!(
+            scrobble_played_seconds(&state, &listen, 2_000, STALE),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn played_seconds_falls_back_to_server_timing_for_old_clients() {
+        let mut state = State::new();
+        state.report_now_playing(&submitted_listen("player-a", "track-a", None, None), 1_000);
+        let listen = submitted_listen("player-a", "track-a", Some(1_000), None);
+        assert_eq!(
+            scrobble_played_seconds(&state, &listen, 1_150, STALE),
+            Some(150)
+        );
+        assert_eq!(
+            scrobble_played_seconds(&state, &listen, 1_150 + STALE + 1, STALE),
+            None
+        );
     }
 }
